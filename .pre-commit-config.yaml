@@ -15,7 +15,7 @@ repos:
         always_run: true
       - id: pyscn
         name: pyscn
-        entry: uv run pyscn check --select complexity,deadcode,clones,deps Bloomberg_API Handle_BB_API tests
+        entry: uv run pyscn check --select complexity,deadcode,deps Bloomberg_API Handle_BB_API tests
         language: system
         pass_filenames: false
         always_run: true

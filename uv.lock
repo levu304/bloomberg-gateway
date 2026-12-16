@@ -20,7 +20,7 @@ dev = [
     { name = "mypy" },
     { name = "pandas-stubs", specifier = "==1.5.3.230321" },
     { name = "pre-commit" },
-    { name = "pyscn", specifier = "==1.33.4" },
+    { name = "pyscn", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = "==1.33.4" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },

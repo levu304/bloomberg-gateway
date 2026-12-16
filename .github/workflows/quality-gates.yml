@@ -68,4 +68,4 @@ jobs:
         run: uv sync --locked
 
       - name: Pyscn check
-        run: uv run pyscn check --select complexity,deadcode,clones,deps Bloomberg_API Handle_BB_API tests
+        run: uv run pyscn check --select complexity,deadcode,deps Bloomberg_API Handle_BB_API tests

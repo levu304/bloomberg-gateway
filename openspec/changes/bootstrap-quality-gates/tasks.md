@@ -15,7 +15,7 @@
 ## 3. Formatting pass
 
 - [x] 3.1 Run `uv run ruff format` over `Bloomberg_API`, `Handle_BB_API`, `tests`; verify `uv run ruff format --check` exits 0 and `uv run ruff check` reports no errors.
-- [ ] 3.2 Create `.git-blame-ignore-revs` with the formatting commit hash and document its use in the commit message; verify `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes `git blame` skip the reformat commit.
+- [x] 3.2 Create `.git-blame-ignore-revs` with the formatting commit hash and document its use in the commit message; verify `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes `git blame` skip the reformat commit.
 
 ## 4. Tests and coverage floor
 

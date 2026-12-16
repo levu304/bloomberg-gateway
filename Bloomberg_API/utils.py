@@ -67,3 +67,6 @@ def _to_gen_(iterable: Iterable[Any]) -> Iterator[Any]:
             yield from _to_gen_(elm)
         else:
             yield elm
+
+# probe: deliberate undefined-name failure
+gate_probe_undefined_name_xyz

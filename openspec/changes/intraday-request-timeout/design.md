@@ -52,7 +52,7 @@ Remove `return` from `finally`. `finally` only calls `session.stop()`. After the
 
 ### D4: Explicit internal `timeout` parameter, default 60 seconds
 
-`process_intra(..., timeout: float = 60.0)`. The value is consumed by `process_intra` only and never forwarded to handler constructors (tick constructor takes no `**kwargs`; bar forwards `**kwargs` to Bloomberg elements). Non-positive timeout raises `ValueError` immediately.
+`process_intra(..., timeout: float = 60.0)`. The value is consumed by `process_intra` only and never forwarded to handler constructors (tick constructor takes no `**kwargs`; bar forwards `**kwargs` to Bloomberg elements). Validate at function entry, before creating a Bloomberg session: non-positive or non-finite timeouts raise `ValueError`. `NaN` defeats the deadline comparison, and positive infinity makes the deadline unreachable. The default and HTTP behavior stay unchanged.
 
 - Why: explicit parameter over the existing `kwargs.pop` pattern, so the forwarding trap cannot recur; internal-only keeps `app.py`/`overrides.py` untouched.
 - Alternative rejected: HTTP query parameter. Adds allowlist, parsing, and bound validation for a tuning knob with no current consumer.

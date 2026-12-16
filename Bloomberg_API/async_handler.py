@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 from datetime import datetime, timedelta
 from typing import Any, Optional, Union, cast
@@ -299,8 +300,8 @@ async def process_intra(
     timeout: float = 60.0,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
-    if timeout <= 0:
-        raise ValueError("timeout must be positive")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
     end_datetime = kwargs.pop("end_datetime", None)
     interval = kwargs.pop("interval", 1)

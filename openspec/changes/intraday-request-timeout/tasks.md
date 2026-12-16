@@ -24,3 +24,8 @@
 - [x] 4.1 Run quality gate: `uv run ruff check`, `uv run ruff format --check`, `uv run mypy Bloomberg_API Handle_BB_API tests`, `uv run pytest --cov`
 - [x] 4.2 Run `openspec validate "intraday-request-timeout" --type change --strict` and confirm all artifacts pass
 - [x] 4.3 Resolve design Open Question: confirm 60s default against production intraday latency before merge; adjust the default constant if evidence warrants
+
+## 5. PR #46 review follow-up
+
+- [x] 5.1 Reject non-finite timeouts in `process_intra` before session creation, preserving non-positive rejection, the 60-second default, and HTTP behavior.
+- [x] 5.2 Extend the invalid-timeout regression test to cover `NaN` and both infinities alongside zero and negative values. Assert `ValueError` and no session creation for each input; run the intraday regression tests.

@@ -1605,8 +1605,8 @@ def test_process_intra_times_out_when_handler_never_reaches_response(
     assert ScriptedAsyncSession.instances[0].stop_calls == 1
 
 
-@pytest.mark.parametrize("timeout", [0.0, -1.0])
-def test_process_intra_rejects_non_positive_timeout_before_session_start(
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_process_intra_rejects_invalid_timeout_before_session_start(
     monkeypatch: pytest.MonkeyPatch, timeout: float
 ) -> None:
     _reset_async_session(monkeypatch, [])

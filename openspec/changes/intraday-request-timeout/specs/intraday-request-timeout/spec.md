@@ -10,6 +10,13 @@ Defines bounded completion for async intraday tick/bar fetches: every fetch term
 
 An async intraday fetch SHALL terminate within its configured timeout even when no terminal event arrives. The timeout SHALL be configurable by the caller, with a bounded default. On expiry the fetch SHALL raise `TimeoutError`, discard partial results, and stop the session.
 
+The timeout SHALL be finite and strictly positive. Invalid values SHALL raise `ValueError` before a Bloomberg session is created.
+
+#### Scenario: Invalid timeout is rejected before session creation
+
+- **WHEN** the caller passes zero, a negative value, `NaN`, positive infinity, or negative infinity
+- **THEN** the fetch raises `ValueError` without creating a Bloomberg session
+
 #### Scenario: Handler never reaches RESPONSE
 
 - **WHEN** a fetch runs with a short configured timeout and the handler never signals completion

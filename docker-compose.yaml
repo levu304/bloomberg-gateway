@@ -1,0 +1,19 @@
+version: "3.7"
+services:
+    blp_api:
+        build: "Bloomberg_API/"
+        container_name: "blb_api"
+        restart: "always"
+        environment:
+            TZ: "Asia/Ho_Chi_Minh"
+            ENV: "production"    
+        ports:
+            - "5555:5000"
+        extra_hosts:
+            - "host.docker.internal:host-gateway"
+        networks:
+            - blp_network
+    
+networks:
+    blp_network:
+        driver: bridge

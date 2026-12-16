@@ -1,0 +1,266 @@
+import blpapi
+from overrides import proc_elms
+
+from datetime import datetime, timedelta
+from pytz import timezone
+import asyncio
+import nest_asyncio
+
+nest_asyncio.apply()
+
+
+class IntradayBarEventHandler(object):
+    # CREATORS
+    def __init__(self, ticker: str, eventType='TRADE', start_datetime: str = None, end_datetime: str = None,
+                 interval=1, tz: str = 'Asia/Ho_Chi_Minh', duration=140, **kwargs):
+        self.ticker = ticker
+        self.eventType = eventType
+        self.interval = interval
+        self.tz = tz
+        self.duration = duration
+        self.ticker_price = []
+        self._process_time(start_datetime, end_datetime)
+        self.kwargs = kwargs
+        self.bEnd = False
+
+    def _process_time(self, start, end):
+        # if no end_date_time and no start_date_time, set default start_date_time to now - interval
+        if start is None and end is None:
+            self.end_date_time = datetime.now(tz=timezone(self.tz))
+            self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
+        # if no end date time and start_date_time is not None, set default end_date_time to start_date_time + interval
+        elif end is None and start is not None:
+            self.start_date_time = datetime.strptime(start, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.end_date_time = self.start_date_time + timedelta(seconds=self.duration)
+        # if no start_date_time and end_date_time is not None, set default start_date_time to end_date_time - interval
+        elif start is None and end is not None:
+            self.end_date_time = datetime.strptime(end, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
+        # if both start_date_time and end_date_time are not None
+        else:
+            self.end_date_time = datetime.strptime(end, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.start_date_time = datetime.strptime(start, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+
+    # MANIPULATORS
+
+    def processEvent(self, event, session):
+        event_type = event.eventType()
+
+        if event_type == blpapi.Event.SESSION_STATUS:
+            # print(f"Processing {self.ticker} SESSION_STATUS event")
+            for message in event:
+                if message.messageType() == blpapi.Name("SessionStarted"):
+                    session.openServiceAsync("//blp/refdata", blpapi.CorrelationId(self.ticker))
+
+        elif event_type == blpapi.Event.SERVICE_STATUS:
+            # print(f"Processing {self.ticker} SERVICE_STATUS event")
+            for message in event:
+                if (message.correlationIds()[0].value() == self.ticker and
+                        message.messageType() == blpapi.Name("ServiceOpened")):
+                    # Construct and issue a Request
+                    service = session.getService("//blp/refdata")
+                    request = service.createRequest("IntradayBarRequest")
+                    request.set("security", self.ticker)
+                    request.set("eventType", self.eventType)
+                    request.set("interval", self.interval)
+
+                    adjust = self.kwargs.pop('adjust', 'all')
+                    if isinstance(adjust, str) and adjust:
+                        if adjust == 'all':
+                            self.kwargs['CshAdjNormal'] = True
+                            self.kwargs['CshAdjAbnormal'] = True
+                            self.kwargs['CapChg'] = True
+                        else:
+                            self.kwargs['CshAdjNormal'] = 'normal' in adjust or 'dvd' in adjust
+                            self.kwargs['CshAdjAbnormal'] = 'abn' in adjust or 'dvd' in adjust
+                            self.kwargs['CapChg'] = 'split' in adjust
+
+                    for elem_name, elem_val in proc_elms(**self.kwargs):
+                        request.set(elem_name, elem_val)
+
+                    request.set('startDateTime', self.start_date_time)
+                    request.set('endDateTime', self.end_date_time)
+
+                    session.sendRequest(request)
+
+                else:
+                    print("Unexpected message")
+                    print(message)
+
+        # elif event_type == blpapi.Event.PARTIAL_RESPONSE:
+        #     print ("Processing PARTIAL_RESPONSE event")
+        #     self.handleTickEvent(event)
+
+        elif event_type == blpapi.Event.RESPONSE:
+            # print (f"Processing {self.ticker} RESPONSE event")
+            for msg in event:
+                msgDict = msg.toPy()
+
+                if "responseError" in msgDict:
+                    responseError = msg["responseError"]
+                    print(f"REQUEST FAILED: {responseError}")
+                    continue
+
+                data = msg["barData"]["barTickData"]
+
+                for item in data:
+                    dict_temp = {
+                        'ticker': self.ticker,
+                        'time': item['time'],
+                        'open': item['open'],
+                        'high': item['high'],
+                        'low': item['low'],
+                        'close': item['close'],
+                        'numEvents': item["numEvents"],
+                        'volume': item["volume"]
+                    }
+                    self.ticker_price.append(dict_temp)
+
+            self.bEnd = True
+
+        else:
+            print("Unexpected Event Type", event_type)
+
+        return False
+
+    def get_price(self):
+        return self.ticker_price
+
+
+class IntradayTickEventHandler(object):
+    # CREATORS
+    def __init__(self, ticker: str, eventType='TRADE', start_datetime: str = None, end_datetime: str = None,
+                 duration=60, tz: str = 'Asia/Ho_Chi_Minh'):
+        self.ticker = ticker
+        self.eventType = eventType
+        self.duration = duration
+        self.tz = tz
+        self.ticker_price = []
+        self.bEnd = False
+        self._process_time(start_datetime, end_datetime)
+
+    def _process_time(self, start, end):
+        # if no end_date_time and no start_date_time, set default start_date_time to now - interval
+        if start is None and end is None:
+            self.end_date_time = datetime.now(tz=timezone(self.tz))
+            self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
+        # if no end date time and start_date_time is not None, set default end_date_time to start_date_time + interval
+        elif end is None and start is not None:
+            self.start_date_time = datetime.strptime(start, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.end_date_time = self.start_date_time + timedelta(seconds=self.duration)
+        # if no start_date_time and end_date_time is not None, set default start_date_time to end_date_time - interval
+        elif start is None and end is not None:
+            self.end_date_time = datetime.strptime(end, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
+        # if both start_date_time and end_date_time are not None
+        else:
+            self.end_date_time = datetime.strptime(end, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+            self.start_date_time = datetime.strptime(start, '%Y-%m-%dT%H:%M:%S').astimezone(
+                timezone(self.tz))
+
+    def processEvent(self, event, session):
+        event_type = event.eventType()
+
+        if event_type == blpapi.Event.SESSION_STATUS:
+            # print(f"Processing {self.ticker} SESSION_STATUS event")
+            for message in event:
+                # print(message)
+                if message.messageType() == blpapi.Name("SessionStarted"):
+                    session.openServiceAsync("//blp/refdata", blpapi.CorrelationId(self.ticker))
+
+        elif event_type == blpapi.Event.SERVICE_STATUS:
+            # print(f"Processing {self.ticker} SERVICE_STATUS event")
+            for message in event:
+                # print(message)
+                if (message.correlationIds()[0].value() == self.ticker and
+                        message.messageType() == blpapi.Name("ServiceOpened")):
+                    # Construct and issue a Request
+                    service = session.getService("//blp/refdata")
+                    request = service.createRequest("IntradayTickRequest")
+                    request.set("security", self.ticker)
+                    for typ in self.eventType:
+                        request.append('eventTypes', typ)
+
+                    # print(self.start_date_time)
+                    # print(self.end_date_time)
+                    request.set('startDateTime', self.start_date_time)
+                    request.set('endDateTime', self.end_date_time)
+
+                    session.sendRequest(request)
+
+
+                else:
+                    print("Unexpected message")
+                    print(message)
+
+        # elif event_type == blpapi.Event.PARTIAL_RESPONSE:
+        #     print ("Processing PARTIAL_RESPONSE event")
+        #     self.handleTickEvent(event)
+
+        elif event_type == blpapi.Event.RESPONSE:
+            # print (f"Processing {self.ticker} RESPONSE event")
+            for msg in event:
+                # print(msg)
+                msgDict = msg.toPy()
+
+                if "responseError" in msgDict:
+                    responseError = msg["responseError"]
+                    print(f"REQUEST FAILED: {responseError}")
+                    continue
+
+                data = msg["tickData"]["tickData"]
+                # print('id:',msg.correlationIds()[0].value())
+
+                for item in data:
+                    dict_temp = {
+                        'ticker': self.ticker,
+                        'time': item['time'],
+                        'type': item.getElementAsString("type"),
+                        'value': item['value'],
+                        'size': item['size'],
+                    }
+                    self.ticker_price.append(dict_temp)
+
+            # print(f"terminate process from {self.ticker} handler")
+            self.bEnd = True
+
+        else:
+            print("Unexpected Event Type", event_type)
+
+        return False
+
+    def get_price(self):
+        return self.ticker_price
+
+
+async def process_intra(sessionOptions, data_type, ticker, eventType='TRADE', **kwargs):
+    start_datetime = kwargs.pop('start_datetime', None)
+    end_datetime = kwargs.pop('end_datetime', None)
+    interval = kwargs.pop('interval', 1)
+    duration = kwargs.pop('duration', 60)
+    if data_type == 'tick':
+        handler = IntradayTickEventHandler(ticker, eventType, start_datetime, end_datetime, duration)
+    else:
+        handler = IntradayBarEventHandler(ticker, eventType, start_datetime, end_datetime, interval, duration=duration,
+                                          **kwargs)
+    session = blpapi.Session(sessionOptions, handler.processEvent)
+
+    # Start Session
+    if not session.startAsync():
+        raise ConnectionError("Failed to start async session.")
+
+    try:
+        # global bEnd
+        while not handler.bEnd:
+            await asyncio.sleep(0)
+    finally:
+        session.stop()
+        prices = handler.get_price()
+        return prices

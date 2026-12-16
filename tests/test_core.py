@@ -7,6 +7,7 @@ current observable behavior, including known bugs (cited by issue number).
 import asyncio
 import gc
 import json
+import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
@@ -308,14 +309,17 @@ class ScriptedSession:
         open_service_result: Union[bool, Mapping[str, bool]] = True,
         send_error: Optional[BaseException] = None,
         try_error: Optional[BaseException] = None,
+        stop_error: Optional[BaseException] = None,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
+        self.next_event_timeouts: list[Any] = []
         self.try_queue: deque[ScriptedEvent] = deque(try_events if try_events else [])
         self._start_result = start_result
         self._start_async_result = start_async_result
         self._open_service_result = open_service_result
         self._send_error = send_error
         self._try_error = try_error
+        self._stop_error = stop_error
         self.sent_requests: list[Any] = []
         self.start_calls = 0
         self.start_async_calls = 0
@@ -325,6 +329,7 @@ class ScriptedSession:
         self.services: dict[str, ScriptedService] = {}
 
     def nextEvent(self, timeout: Any = None) -> ScriptedEvent:
+        self.next_event_timeouts.append(timeout)
         if not self.queue:
             raise AssertionError("ScriptedSession event queue exhausted")
         return self.queue.popleft()
@@ -348,6 +353,10 @@ class ScriptedSession:
 
     def stop(self) -> None:
         self.stop_calls += 1
+        if self._stop_error is not None:
+            raise self._stop_error
+        # Real session stop discards queued events for abandoned requests.
+        self.queue.clear()
 
     def openService(self, service_name: str) -> bool:
         self.open_service_calls.append(service_name)
@@ -500,6 +509,213 @@ def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
         ]
     )
     assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == ["after"]
+
+
+# --- blp1 field_search --------------------------------------------------------
+
+
+def _field_search_message(field_id: str) -> ScriptedMessage:
+    return ScriptedMessage(
+        payload={
+            "fieldData": [
+                {
+                    "id": field_id,
+                    "fieldInfo": {
+                        "mnemonic": field_id,
+                        "description": f"{field_id} description",
+                        "categoryName": ["Pricing"],
+                    },
+                }
+            ]
+        }
+    )
+
+
+def _field_search_row(field_id: str) -> dict[str, Any]:
+    return {
+        "fieldId": field_id,
+        "mnemonic": field_id,
+        "description": f"{field_id} description",
+        "categoryName": ["Pricing"],
+    }
+
+
+def test_field_search_only_timeouts_raise_connection_error_issue8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    # Raised on the 21st timeout; session stopped, so the remaining queued
+    # timeouts and the abandoned request's late RESPONSE are discarded.
+    assert session.stop_calls == 1
+    assert len(session.queue) == 0
+    # Every wait carried the 500ms timeout that makes TIMEOUT events occur.
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_field_search_partial_then_response_returns_all_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [
+        _field_search_row("PX_LAST"),
+        _field_search_row("VOLUME"),
+    ]
+    assert session.stop_calls == 0
+
+
+def test_field_search_timeouts_below_bound_then_response_returns_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(3)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+
+
+def test_field_search_timeouts_exactly_at_bound_then_response_returns_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(20)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_field_search_cumulative_timeouts_across_partials_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(10)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("VOLUME")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(11)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")]),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    # 21 cumulative TIMEOUTs exceed the bound; partials do not reset the count.
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+
+
+def test_field_search_only_session_status_events_raise_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(25)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_field_search_only_non_failure_request_status_events_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(
+            blpapi.Event.REQUEST_STATUS,
+            [ScriptedMessage(message_type="RequestStarted")],
+        )
+        for _ in range(25)
+    ]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+
+
+def test_field_search_partial_response_resets_non_progress_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [
+        _field_search_row("PX_LAST"),
+        _field_search_row("VOLUME"),
+    ]
+    assert session.stop_calls == 0
+
+
+def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_apibb(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert api._started is False
+    # Stale PX_LAST RESPONSE was discarded with the stopped session; the
+    # restarted session delivers only the new search's own RESPONSE.
+    session.queue.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]))
+    assert api.field_search("volume") == [_field_search_row("VOLUME")]
+    assert session.start_calls == 2
+
+
+def test_field_search_stop_failure_does_not_mask_timeout_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    session = ScriptedSession(events, stop_error=RuntimeError("stop boom"))
+    api = _make_apibb(monkeypatch, session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="timed out"),
+    ):
+        api.field_search("volume")
+    assert api._started is False
+    assert session.stop_calls == 1
+    stop_records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(stop_records) == 1
+    assert stop_records[0].levelno == logging.ERROR
+    assert stop_records[0].exc_info is not None
+    assert stop_records[0].exc_info[0] is RuntimeError
+    # Clear the scripted error so GC-time __del__ stop stays silent.
+    session._stop_error = None
+
+
+def test_field_search_request_failure_returns_collected_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(
+                blpapi.Event.REQUEST_STATUS,
+                [ScriptedMessage(message_type="RequestFailure")],
+            ),
+        ]
+    )
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+    assert session.stop_calls == 0
 
 
 # --- process.process_ref / elemValue / failure classification -----------------

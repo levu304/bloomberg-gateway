@@ -24,7 +24,7 @@
 - [x] 4.3 Add BQL tests: service-open failure returns the failure string (pin citing issue #15); scripted events with JSON-string `toPy()` payloads parse `results` values into title-cased columns and `idColumn` into `ID`; send/parse exception raises `ConnectionError`. Verify `uv run pytest tests/test_core.py -k bql` passes.
 - [x] 4.4 Add `ApiBB` wrapper forwarding tests: each delegate (`get_field_data`, `get_bulk_data`, `get_historical_data`, `get_bql_data`, intraday wrappers) forwards exact tickers/fields/event-types to the underlying `BloombergApi` methods on a recording fake. Verify `uv run pytest tests/test_core.py -k apibb` passes.
 
-## 5. `async_handler.py` behavioral tests (stays omitted)
+## 5. `async_handler.py` behavioral tests (un-omitted: 67%, surface 80%)
 
 - [x] 5.1 Add `_process_time` tests for both handlers: all four start/end combinations produce the documented start/end datetimes in the configured timezone. Verify `uv run pytest tests/test_core.py -k process_time` passes.
 - [x] 5.2 Add `process_intra` tests with a Session fake whose `startAsync` synchronously drives `handler.processEvent`: tick type selects the tick handler and bar type the bar handler; `startAsync` returning `False` raises `ConnectionError`; scripted RESPONSE events return collected prices and call `session.stop()`. Verify `uv run pytest tests/test_core.py -k process_intra` passes.
@@ -33,7 +33,7 @@
 ## 6. Coverage ratchet documentation and projection
 
 - [x] 6.1 Measure projected coverage for `blp1.py` and `async_handler.py` with an explicit coverage-config override run (omit disabled for those modules only); verify the run completes and record each module's percentage.
-- [x] 6.2 Update the `[tool.coverage.run] omit` comment in root `pyproject.toml`: every remaining entry (`blp1.py`, `async_handler.py`, `stock_info.py`, `script.py`, `test.py`) carries its reason and exit criterion, including the measured projections from 6.1 and issue references #22/#27. Verify `uv run pytest --cov` still passes at or above 70%.
+- [x] 6.2 Update the `[tool.coverage.run] omit` comment in root `pyproject.toml`: every remaining entry (`blp1.py`, `stock_info.py`, `script.py`, `test.py`) carries its reason and exit criterion, `async_handler.py` leaves the omit list (including it keeps the surface ≥70%), including the measured projections from 6.1 and issue references #22/#27. Verify `uv run pytest --cov` still passes at or above 70%.
 
 ## 7. Full gate integration
 

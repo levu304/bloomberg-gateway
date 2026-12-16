@@ -41,3 +41,8 @@
 - [x] 7.2 Make `TickItem.getElementAsString` assert the argument is a `blpapi.Name` before lookup (`tests/test_core.py:399`), mirroring `FakeRequest`, so a bare-`str` regression in the tick loop fails the suite
 - [x] 7.3 Annotate `FakeRequest.set`/`append` name parameters as `blpapi.Name` (`tests/test_core.py:198,202`) to match the assertions added at `:199,203`
 - [x] 7.4 Re-run the full local quality gate from a locked sync; verify every check passes and update the PR body verification counts if the test count changes
+
+## 8. Third review findings (commit da0d6d4 OCR delegate review)
+
+- [x] 8.1 Make `test_get_market_data_without_correlation_id_yields_none_ticker` terminate deterministically: take the first row with `next()`, then close the generator via `cast(Any, rows).close()` so the `finally: unsubscribe` path runs regardless of fake queue state; drop reliance on `ScriptedSession` queue-exhaustion `AssertionError` (and the `maxEvents=1` loop-back into `nextEvent`); keep row-equality and subscribe/unsubscribe assertions unchanged
+- [x] 8.2 Re-run the full local quality gate from a locked sync; verify every check passes and update the PR body verification counts only if the test count changes

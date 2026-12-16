@@ -965,8 +965,10 @@ def test_get_market_data_without_correlation_id_yields_none_ticker(
     message = ScriptedMessage(children=[el("PX_LAST", 10.5)], has_correlation_id=False)
     session = ScriptedSession([ScriptedEvent(blpapi.Event.SUBSCRIPTION_DATA, [message])])
     api = _make_api(monkeypatch, session)
-    rows = list(api.get_market_data("ACB VN Equity", ["PX_LAST"], info="PX_LAST", maxEvents=1))
-    assert rows == [{"TICKER": None, "FIELD": "PX_LAST", "PX_LAST": 10.5}]
+    rows = api.get_market_data("ACB VN Equity", ["PX_LAST"], info="PX_LAST")
+    row = next(rows)
+    assert row == {"TICKER": None, "FIELD": "PX_LAST", "PX_LAST": 10.5}
+    cast(Any, rows).close()
     assert len(session.subscribe_calls) == 1
     assert len(session.unsubscribe_calls) == 1
 

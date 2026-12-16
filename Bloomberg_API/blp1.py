@@ -1,44 +1,40 @@
-import blpapi
-
-from process import rec_events, process_ref, checkFailures, elemValue, processMiscEvents
-from collections import defaultdict
-import utils
-from overrides import proc_elms, proc_ovrds
-from async_handler import process_intra
-
-import pandas as pd
-from collections.abc import Iterable
 import asyncio
-from dotenv import dotenv_values
-import os
 import logging
+import os
+from collections.abc import Iterable, Iterator
+from typing import Any, Optional, Union, cast
 
-config = {
-      **dotenv_values(".env.development"),
-      **os.environ
-}
+import blpapi
+import pandas as pd
+import utils
+from async_handler import process_intra
+from dotenv import dotenv_values
+from overrides import proc_elms, proc_ovrds
+from process import checkFailures, elemValue, process_ref, processMiscEvents, rec_events
+
+config = {**dotenv_values(".env.development"), **os.environ}
 
 blpHost = "localhost"
 
-if config['ENV'] == "production":
+if config["ENV"] == "production":
     blpHost = "host.docker.internal"
 
 logger = logging.getLogger(__name__)
 
 
 class BloombergApi(object):
-    def __init__(self):
+    def __init__(self) -> None:
         self._started = False
         self.sessionOptions = blpapi.SessionOptions()
         self.sessionOptions.setServerHost(blpHost)
         self.sessionOptions.setClientMode(2)
         self.session = blpapi.Session(self.sessionOptions)
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Exit session the class instance is being destroyed."""
         self.session.stop()
 
-    def start(self):
+    def start(self) -> None:
         """Start the blpapi.Session and open relevant services."""
         if not self._started:
             try:
@@ -52,9 +48,9 @@ class BloombergApi(object):
                 # Safely attempt to read diagnostic event(s) without assuming availability
                 try:
                     it = self.session.tryNextEvent()
-                    msg = None
+                    msg: Any = None
                     try:
-                        msg = next(iter(it))
+                        msg = next(iter(cast(blpapi.Event, it)))
                     except StopIteration:
                         msg = "<no diagnostic message>"
                     logger.info(f"Failed to connect to Bloomberg:\n{msg}")
@@ -63,22 +59,22 @@ class BloombergApi(object):
                 raise ConnectionError("Failed to start Bloomberg session")
             logger.debug(f"Started {self!r}")
 
-    def field_search(self, search_spec: str) -> list:
-        """"
+    def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:
+        """ "
         Bloomberg field search tool
         Args:
             search_spec: search keyword
         """
-        rows = []
+        rows: list[dict[str, Any]] = []
         if self.session.openService("//blp/apiflds"):
             apifldsService = self.session.getService("//blp/apiflds")
 
             request = apifldsService.createRequest("FieldSearchRequest")
 
             request.set("searchSpec", search_spec)
-            exclude = request.getElement("include")
-            # exclude.setElement('productType','Equity')
-            # exclude.setElement("fieldType", "Static")
+            _exclude = request.getElement("include")
+            # _exclude.setElement('productType','Equity')
+            # _exclude.setElement("fieldType", "Static")
 
             request.set("returnFieldDocumentation", False)
 
@@ -98,10 +94,10 @@ class BloombergApi(object):
                             done = True
                             break
 
-                elif eventType == blpapi.Event.PARTIAL_RESPONSE or eventType == blpapi.Event.RESPONSE:
-
+                elif (
+                    eventType == blpapi.Event.PARTIAL_RESPONSE or eventType == blpapi.Event.RESPONSE
+                ):
                     for msg in event:
-
                         fields = msg["fieldData"]
                         for field in fields:
                             fieldId = field["id"]
@@ -110,26 +106,30 @@ class BloombergApi(object):
                                 # fieldMnemonic = fieldInfo["mnemonic"]
                                 # fieldDesc = fieldInfo["description"]
 
-                                cat_objs = fieldInfo['categoryName']
+                                cat_objs = fieldInfo["categoryName"]
                                 categs = []
                                 for categ in cat_objs:
                                     categs.append(categ)
 
-                                row = {'fieldId': fieldId,
-                                       'mnemonic': fieldInfo["mnemonic"],
-                                       'description': fieldInfo["description"],
-                                       'categoryName': categs}
+                                row = {
+                                    "fieldId": fieldId,
+                                    "mnemonic": fieldInfo["mnemonic"],
+                                    "description": fieldInfo["description"],
+                                    "categoryName": categs,
+                                }
                                 rows.append(row)
                             else:
                                 errorMsg = field["fieldError"]["message"]
                                 print(f" ERROR: {fieldId} - {errorMsg}")
-                                row = {'fieldId': fieldId, 'errorMsg': errorMsg}
+                                row = {"fieldId": fieldId, "errorMsg": errorMsg}
                                 rows.append(row)
                 if eventType == blpapi.Event.RESPONSE:
                     done = True
         return rows
 
-    def get_field_data(self, tickers, flds, **kwargs) -> list or str:
+    def get_field_data(
+        self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Union[list[Any], str]:
         """
         Bloomberg reference data
         Args:
@@ -152,20 +152,20 @@ class BloombergApi(object):
         if not self.session.openService("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
-        svc = self.session.getService('//blp/refdata')
+        svc = self.session.getService("//blp/refdata")
 
-        req = svc.createRequest('ReferenceDataRequest')
+        req = svc.createRequest("ReferenceDataRequest")
         for ticker in tickers:
-            req.append('securities', ticker)
+            req.append("securities", ticker)
 
         for field in flds:
-            req.append('fields', field)
+            req.append("fields", field)
 
-        ovrds = req.getElement('overrides')
+        ovrds = req.getElement("overrides")
         for ovrd_fld, ovrd_val in proc_ovrds(**kwargs):
             ovrd = ovrds.appendElement()
-            ovrd.setElement('fieldId', ovrd_fld)
-            ovrd.setElement('value', ovrd_val)
+            ovrd.setElement("fieldId", ovrd_fld)
+            ovrd.setElement("value", ovrd_val)
 
         try:
             self.session.sendRequest(req)
@@ -191,14 +191,16 @@ class BloombergApi(object):
             if result.empty:
                 return []
 
-            result = result.pivot(index='ticker', columns='field', values='value').reset_index()
+            result = result.pivot(index="ticker", columns="field", values="value").reset_index()
             result.columns.name = None
-            return result.to_dict('records')
+            return result.to_dict("records")
         except Exception as e:
             logger.exception("Error while getting field data")
             raise ConnectionError("Failed to retrieve field data from Bloomberg") from e
 
-    def get_bulk_data(self, tickers, flds, **kwargs) -> list or pd.DataFrame:
+    def get_bulk_data(
+        self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Union[list[Any], str]:
         """
         Bloomberg block data
         Args:
@@ -223,20 +225,20 @@ class BloombergApi(object):
         if not self.session.openService("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
-        svc = self.session.getService('//blp/refdata')
+        svc = self.session.getService("//blp/refdata")
 
-        req = svc.createRequest('ReferenceDataRequest')
+        req = svc.createRequest("ReferenceDataRequest")
         for ticker in tickers:
-            req.append('securities', ticker)
+            req.append("securities", ticker)
 
         for field in flds:
-            req.append('fields', field)
+            req.append("fields", field)
 
-        ovrds = req.getElement('overrides')
+        ovrds = req.getElement("overrides")
         for ovrd_fld, ovrd_val in proc_ovrds(**kwargs):
             ovrd = ovrds.appendElement()
-            ovrd.setElement('fieldId', ovrd_fld)
-            ovrd.setElement('value', ovrd_val)
+            ovrd.setElement("fieldId", ovrd_fld)
+            ovrd.setElement("value", ovrd_val)
 
         try:
             self.session.sendRequest(req)
@@ -246,8 +248,14 @@ class BloombergApi(object):
             logger.exception("Error while getting bulk data")
             raise ConnectionError("Failed to retrieve bulk data from Bloomberg") from e
 
-    def get_historical_data(self, tickers: list, fields: list, start_date: str, end_date: str,
-                            **kwargs) -> list or str:
+    def get_historical_data(
+        self,
+        tickers: Union[str, list[str]],
+        fields: Union[str, list[str]],
+        start_date: Optional[str],
+        end_date: Optional[str],
+        **kwargs: Any,
+    ) -> Any:
         """
         Bloomberg historical data
         Args:
@@ -273,8 +281,8 @@ class BloombergApi(object):
         if not tickers:
             raise ValueError("Please provide tickers!")
 
-        end_date = utils.fmt_dt(end_date, fmt='%Y%m%d')
-        start_date = utils.fmt_dt(start_date, fmt='%Y%m%d')
+        end_date = utils.fmt_dt(end_date, fmt="%Y%m%d")
+        start_date = utils.fmt_dt(start_date, fmt="%Y%m%d")
 
         if not self.session.openService("//blp/refdata"):
             return "Failed to open //blp/refdata"
@@ -284,27 +292,28 @@ class BloombergApi(object):
 
         if isinstance(tickers, str):
             tickers = [tickers]
+        ticker: Optional[str]
         for ticker in tickers:
-            request.append('securities', ticker)
+            request.append("securities", ticker)
         if isinstance(fields, str):
             fields = [fields]
         for fld in fields:
-            request.append('fields', fld)
+            request.append("fields", fld)
 
-        adjust = kwargs.pop('adjust', 'all')
-        df = kwargs.pop('df', False)
+        adjust = kwargs.pop("adjust", "all")
+        df = kwargs.pop("df", False)
         if isinstance(adjust, str) and adjust:
-            if adjust == 'all':
-                kwargs['CshAdjNormal'] = True
-                kwargs['CshAdjAbnormal'] = True
-                kwargs['CapChg'] = True
+            if adjust == "all":
+                kwargs["CshAdjNormal"] = True
+                kwargs["CshAdjAbnormal"] = True
+                kwargs["CapChg"] = True
             else:
-                kwargs['CshAdjNormal'] = 'normal' in adjust or 'dvd' in adjust
-                kwargs['CshAdjAbnormal'] = 'abn' in adjust or 'dvd' in adjust
-                kwargs['CapChg'] = 'split' in adjust
+                kwargs["CshAdjNormal"] = "normal" in adjust or "dvd" in adjust
+                kwargs["CshAdjAbnormal"] = "abn" in adjust or "dvd" in adjust
+                kwargs["CapChg"] = "split" in adjust
 
-        request.set('startDate', start_date)
-        request.set('endDate', end_date)
+        request.set("startDate", start_date)
+        request.set("endDate", end_date)
 
         for elem_name, elem_val in proc_elms(**kwargs):
             request.set(elem_name, elem_val)
@@ -321,17 +330,25 @@ class BloombergApi(object):
 
                 if ev.eventType() in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
                     for msg in ev:
-                        if not msg.hasElement('securityData'):
+                        if not msg.hasElement("securityData"):
                             continue
-                        security = msg.getElement('securityData')
-                        ticker = security.getElementAsString('security') if security.hasElement('security') else None
-                        if not security.hasElement('fieldData'):
+                        security = msg.getElement("securityData")
+                        ticker = (
+                            security.getElementAsString("security")
+                            if security.hasElement("security")
+                            else None
+                        )
+                        if not security.hasElement("fieldData"):
                             continue
                         data_fields = security.getElement("fieldData")
 
                         for f in data_fields:
-                            date_str = f.getElement('date').getValueAsString() if f.hasElement('date') else None
-                            row = {'ticker': ticker, 'date': date_str}
+                            date_str = (
+                                f.getElement("date").getValueAsString()
+                                if f.hasElement("date")
+                                else None
+                            )
+                            row: dict[str, Any] = {"ticker": ticker, "date": date_str}
                             for field in fields:
                                 if f.hasElement(field):
                                     try:
@@ -348,12 +365,11 @@ class BloombergApi(object):
             raise ConnectionError("Failed to retrieve historical data from Bloomberg") from e
 
         if df:
-            res = pd.DataFrame(items)
-            if res.empty or any(fld not in res for fld in ['ticker', 'field']):
+            res: Any = pd.DataFrame(items)
+            if res.empty or any(fld not in res for fld in ["ticker", "field"]):
                 return pd.DataFrame()
             return (
-                res
-                .set_index(['ticker', 'date'])
+                res.set_index(["ticker", "date"])
                 .unstack(level=0)
                 .rename_axis(index=None, columns=[None, None])
                 .swaplevel(0, 1, axis=1)
@@ -362,7 +378,13 @@ class BloombergApi(object):
             )
         return items
 
-    async def get_intraday_data(self, data_type, tickers: list, eventTypes: list, **kwargs):
+    async def get_intraday_data(
+        self,
+        data_type: str,
+        tickers: Any,
+        eventTypes: Union[str, list[str]],
+        **kwargs: Any,
+    ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
         Args:
@@ -376,7 +398,8 @@ class BloombergApi(object):
         ]
         kwargs:
             start_datetime: {string} format "yyyy-mm-ddThh:mm:ss"
-            end_date: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request will default to current time
+            end_date: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request
+            will default to current time
             interval: {int: 1 to 1440}: Sets the length of each time bar in the response in minutes.
             If omitted, the request will default to 1 minute
         """
@@ -387,14 +410,20 @@ class BloombergApi(object):
             tickers = [tickers]
         if isinstance(eventTypes, str):
             eventTypes = [eventTypes]
-        if data_type == 'tick':
-            tasks = [process_intra(self.sessionOptions, data_type, ticker, eventTypes, **kwargs) for ticker in tickers]
+        if data_type == "tick":
+            tasks = [
+                process_intra(self.sessionOptions, data_type, ticker, eventTypes, **kwargs)
+                for ticker in tickers
+            ]
         else:
-            tasks = [process_intra(self.sessionOptions, data_type, ticker, eventType, **kwargs) for ticker in tickers
-                     for eventType in eventTypes]
+            tasks = [
+                process_intra(self.sessionOptions, data_type, ticker, eventType, **kwargs)
+                for ticker in tickers
+                for eventType in eventTypes
+            ]
         prices = await asyncio.gather(*tasks, return_exceptions=True)
         # Log and filter out exceptions, keep successful lists
-        safe_results = []
+        safe_results: list[Any] = []
         for result in prices:
             if isinstance(result, Exception):
                 logger.exception("Error during intraday data fetch (async)", exc_info=result)
@@ -402,7 +431,13 @@ class BloombergApi(object):
             safe_results.append(result)
         return safe_results
 
-    def get_market_data(self, tickers: list, flds: list = None, info: list = None, maxEvents: int = 0):
+    def get_market_data(
+        self,
+        tickers: Union[str, list[str]],
+        flds: Optional[Union[str, list[str]]] = None,
+        info: Optional[Union[str, list[str], Iterable[str], set[str]]] = None,
+        maxEvents: int = 0,
+    ) -> Iterator[dict[str, Any]]:
         from itertools import product
 
         if isinstance(tickers, str):
@@ -422,18 +457,22 @@ class BloombergApi(object):
             info = [key.upper() for key in info]
         if info is None:
             info = {
-                'LAST_PRICE', 'BID', 'ASK', 'LAST_PRICE_TIME_TODAY_REALTIME',
-                'LAST_BID_TIME_TODAY_REALTIME', 'LAST_ASK_TIME_TODAY_REALTIME',
-                'PRICE_LAST_TIME_RT'
+                "LAST_PRICE",
+                "BID",
+                "ASK",
+                "LAST_PRICE_TIME_TODAY_REALTIME",
+                "LAST_BID_TIME_TODAY_REALTIME",
+                "LAST_ASK_TIME_TODAY_REALTIME",
+                "PRICE_LAST_TIME_RT",
             }
 
-        if not self.session.openService('//blp/mktdata'):
+        if not self.session.openService("//blp/mktdata"):
             checkFailures(self.session)
-            return "Failed to openSerivce //blp/mktdata"
+            return "Failed to openSerivce //blp/mktdata"  # type: ignore[return-value]  # generator early-exit
 
         subscriptions = blpapi.SubscriptionList()
         for ticker in tickers:
-            topic = f'//blp/mktdata/{ticker}'
+            topic = f"//blp/mktdata/{ticker}"
             cid = blpapi.CorrelationId(ticker)
             subscriptions.add(topic, s_flds, correlationId=cid)
 
@@ -444,8 +483,8 @@ class BloombergApi(object):
             while True and (eventCount <= maxEvents if maxEvents else True):
                 # Use a timeout to avoid blocking forever
                 try:
-                    event = self.session.nextEvent(1000)
-                except Exception as e:
+                    event: Any = self.session.nextEvent(1000)
+                except Exception:
                     logger.exception("Error while waiting for market data event")
                     break
                 if event is None:
@@ -464,8 +503,8 @@ class BloombergApi(object):
 
                         yield {
                             **{
-                                'TICKER': msg.correlationId().value(),
-                                'FIELD': fld,
+                                "TICKER": msg.correlationId().value(),
+                                "FIELD": fld,
                             },
                             **{
                                 str(elem.name()): elemValue(elem)
@@ -486,8 +525,9 @@ class BloombergApi(object):
             except Exception:
                 pass
 
-    def get_bql_data(self, expression: str):
+    def get_bql_data(self, expression: Optional[str]) -> Union[dict[str, Any], str]:
         import json
+
         """
         Bloomberg historical intraday tick / bar data
         Args:
@@ -503,8 +543,8 @@ class BloombergApi(object):
         try:
             self.session.sendRequest(request)
 
-            response = {}
-            last_result = None
+            response: dict[str, Any] = {}
+            last_result: Any = None
             while True:
                 event = self.session.nextEvent()
                 eventType = event.eventType()
@@ -514,7 +554,7 @@ class BloombergApi(object):
                         resDict = json.loads(msg.toPy())
                         results = resDict.get("results", {})
                         for key, result in results.items():
-                            column_name = key.replace('_', ' ').title()
+                            column_name = key.replace("_", " ").title()
                             values = result.get("valuesColumn", {}).get("values", [])
                             response[column_name] = values
                             last_result = result
@@ -522,7 +562,7 @@ class BloombergApi(object):
                     break
 
             if last_result and "idColumn" in last_result:
-                response['ID'] = last_result["idColumn"].get("values", [])
+                response["ID"] = last_result["idColumn"].get("values", [])
             return response
         except Exception as e:
             logger.exception("Error while executing BQL query")
@@ -530,18 +570,18 @@ class BloombergApi(object):
 
 
 class ApiBB(BloombergApi):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
 
-    def getIndexMembers(self, indices):
+    def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
         if isinstance(indices, str):
             indices = [indices]
         self.start()
-        tickers = super().get_bulk_data([index + ' INDEX' for index in indices], ['INDX_MEMBERS'])
-        return list(map(lambda x: x['Member Ticker and Exchange Code'] + ' Equity', tickers))
+        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
+        return list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
 
-    def field_search(self, search_spec: str) -> list:
-        """"
+    def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:
+        """ "
         Bloomberg field search tool
         Args:
             search_spec: search keyword
@@ -550,7 +590,9 @@ class ApiBB(BloombergApi):
         info = super().field_search(search_spec)
         return info
 
-    def get_field_data(self, tickers, flds, **kwargs) -> list or str:
+    def get_field_data(
+        self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Union[list[Any], str]:
         """
         Bloomberg reference data
         Args:
@@ -562,13 +604,17 @@ class ApiBB(BloombergApi):
         """
         self.start()
         if not tickers:
-            indices = ['VNINDEX', 'VHINDEX', 'VHUINDEX']
-            tickers = super().get_bulk_data([index + ' INDEX' for index in indices], ['INDX_MEMBERS'])
-            tickers = list(map(lambda x: x['Member Ticker and Exchange Code'] + ' Equity', tickers))
+            indices = ["VNINDEX", "VHINDEX", "VHUINDEX"]
+            tickers = super().get_bulk_data(
+                [index + " INDEX" for index in indices], ["INDX_MEMBERS"]
+            )
+            tickers = list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
         data = super().get_field_data(tickers, flds, **kwargs)
         return data
 
-    def get_bulk_data(self, tickers, flds, **kwargs) -> list or pd.DataFrame:
+    def get_bulk_data(
+        self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Union[list[Any], str]:
         """
         Bloomberg block data
         Args:
@@ -584,8 +630,14 @@ class ApiBB(BloombergApi):
         data = super().get_bulk_data(tickers, flds, **kwargs)
         return data
 
-    def get_historical_data(self, tickers: list, fields: list, start_date: str, end_date: str,
-                            **kwargs) -> list or str:
+    def get_historical_data(
+        self,
+        tickers: Union[str, list[str]],
+        fields: Union[str, list[str]],
+        start_date: Optional[str],
+        end_date: Optional[str],
+        **kwargs: Any,
+    ) -> Any:
         """
         Bloomberg historical data
         Args:
@@ -608,7 +660,9 @@ class ApiBB(BloombergApi):
         data = super().get_historical_data(tickers, fields, start_date, end_date, **kwargs)
         return data
 
-    async def get_tick_data(self, tickers: list, eventTypes: list, **kwargs):
+    async def get_tick_data(
+        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+    ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
         Args:
@@ -620,16 +674,22 @@ class ApiBB(BloombergApi):
         ]
         kwargs:
             start_datetime: {string} format "yyyy-mm-ddThh:mm:ss"
-            end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request will default to current time
-            duration: time period of data (in seconds). If omitted, the request will default to 60 seconds
+            end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request
+            will default to current time
+            duration: time period of data (in seconds). If omitted, the request will
+            default to 60 seconds
         """
-        data = await super().get_intraday_data(data_type='tick', tickers=tickers, eventTypes=eventTypes, **kwargs)
-        res = []
+        data = await super().get_intraday_data(
+            data_type="tick", tickers=tickers, eventTypes=eventTypes, **kwargs
+        )
+        res: list[Any] = []
         for sublist in data:
             res.extend(sublist)
         return res
 
-    async def get_bar_data(self, tickers: list, eventTypes: list, **kwargs):
+    async def get_bar_data(
+        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+    ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
         Args:
@@ -638,10 +698,12 @@ class ApiBB(BloombergApi):
                 bar: [TRADE, BID, ASK, BID_BEST, ASK_BEST, BEST_BID, BEST_ASK]
         kwargs:
             start_datetime: {string} format "yyyy-mm-ddThh:mm:ss"
-            end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request will default to current time
+            end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request
+            will default to current time
             interval: {int: 1 to 1440}: Sets the length of each time bar in the response in minutes.
             If omitted, the request will default to 1 minute
-            duration: time period of data (in days). If omitted, the request will default to 140 days
+            duration: time period of data (in days). If omitted, the request will
+            default to 140 days
             tz: timezone. If omitted, 'Asia/Ho_Chi_Minh' will be used.
 
             adjust: `all`, `dvd`, `normal`, `abn` (=abnormal), `split`, `-` or None
@@ -652,13 +714,22 @@ class ApiBB(BloombergApi):
                 Case 3: `all` == `dvd|split` == adjust for all
                 Case 4: None == Bloomberg default OR use kwargs
         """
-        data = await super().get_intraday_data(data_type='bar', tickers=tickers, eventTypes=eventTypes, **kwargs)
-        res = []
+        data = await super().get_intraday_data(
+            data_type="bar", tickers=tickers, eventTypes=eventTypes, **kwargs
+        )
+        res: list[Any] = []
         for sublist in data:
             res.extend(sublist)
         return res
 
-    def get_historical_data_by_index(self, indices, fields, start_date, end_date, **kwargs):
+    def get_historical_data_by_index(
+        self,
+        indices: Union[str, list[str]],
+        fields: Union[str, list[str]],
+        start_date: Optional[str],
+        end_date: Optional[str],
+        **kwargs: Any,
+    ) -> Any:
         """
         Bloomberg historical data for all index(s) tickers
         Args:
@@ -681,22 +752,30 @@ class ApiBB(BloombergApi):
             raise ValueError("Please provide index(es)!")
 
         self.start()
-        tickers = super().get_bulk_data([index + ' INDEX' for index in indices], ['INDX_MEMBERS'])
-        members_list = list(map(lambda x: x['Member Ticker and Exchange Code'] + ' Equity', tickers))
+        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
+        members_list = list(
+            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
+        )
         data = super().get_historical_data(members_list, fields, start_date, end_date, **kwargs)
         return data
 
-    def get_field_data_by_index(self, indices, flds, **kwargs):
+    def get_field_data_by_index(
+        self, indices: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Any:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         self.start()
-        tickers = super().get_bulk_data([index + ' INDEX' for index in indices], ['INDX_MEMBERS'])
-        members_list = list(map(lambda x: x['Member Ticker and Exchange Code'] + ' Equity', tickers))
+        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
+        members_list = list(
+            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
+        )
         data = super().get_field_data(members_list, flds, **kwargs)
         return data
 
-    def get_bulk_data_by_index(self, indices, flds, **kwargs):
+    def get_bulk_data_by_index(
+        self, indices: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
+    ) -> Any:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
@@ -704,34 +783,44 @@ class ApiBB(BloombergApi):
         if isinstance(indices, str):
             indices = [indices]
 
-        tickers = super().get_bulk_data([index + ' INDEX' for index in indices], ['INDX_MEMBERS'])
-        members_list = list(map(lambda x: x['Member Ticker and Exchange Code'] + ' Equity', tickers))
+        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
+        members_list = list(
+            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
+        )
         data = super().get_bulk_data(members_list, flds, **kwargs)
         return data
 
-    async def get_tick_data_by_index(self, indices, eventTypes, **kwargs):
+    async def get_tick_data_by_index(
+        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+    ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
-        data = await super().get_intraday_data(data_type='tick', tickers=members_list, eventTypes=eventTypes, **kwargs)
-        res = []
+        data = await super().get_intraday_data(
+            data_type="tick", tickers=members_list, eventTypes=eventTypes, **kwargs
+        )
+        res: list[Any] = []
         for sublist in data:
             res.extend(sublist)
         return res
 
-    async def get_bar_data_by_index(self, indices, eventTypes, **kwargs):
+    async def get_bar_data_by_index(
+        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+    ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
-        data = await super().get_intraday_data(data_type='bar', tickers=members_list, eventTypes=eventTypes, **kwargs)
-        res = []
+        data = await super().get_intraday_data(
+            data_type="bar", tickers=members_list, eventTypes=eventTypes, **kwargs
+        )
+        res: list[Any] = []
         for sublist in data:
             res.extend(sublist)
         return res
 
-    def get_bql_data(self, expression):
+    def get_bql_data(self, expression: Optional[str]) -> Union[dict[str, Any], str]:
         self.start()
         data = super().get_bql_data(expression=expression)
         return data

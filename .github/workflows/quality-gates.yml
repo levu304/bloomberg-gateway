@@ -1,0 +1,39 @@
+name: quality-gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gates:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v3
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Ruff check
+        run: uv run ruff check Bloomberg_API Handle_BB_API tests
+
+      - name: Ruff format check
+        run: uv run ruff format --check Bloomberg_API Handle_BB_API tests
+
+      - name: Mypy (strict)
+        run: uv run mypy Bloomberg_API Handle_BB_API tests
+
+      - name: Pytest with coverage
+        run: uv run pytest --cov

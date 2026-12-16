@@ -1,10 +1,17 @@
+from typing import Any, Optional, cast
+
+import pandas as pd
+import requests
 import utils
 
-import requests
-import pandas as pd
 
-
-def get_bar_data_by_ticker(tickers, eventTypes, start_datetime, end_datetime, **kwargs):
+def get_bar_data_by_ticker(
+    tickers: list[str],
+    eventTypes: list[str],
+    start_datetime: Optional[str],
+    end_datetime: Optional[str],
+    **kwargs: Any,
+) -> dict[Any, pd.DataFrame]:
     """
     Bloomberg historical intraday tick / bar data
     Args:
@@ -20,28 +27,33 @@ def get_bar_data_by_ticker(tickers, eventTypes, start_datetime, end_datetime, **
                 Case 4: None == Bloomberg default OR use kwargs
     kwargs:
         start_datetime: {string} format "yyyy-mm-ddThh:mm:ss"
-        end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request will default to current time
+        end_datetime: {string} format "yyyy-mm-ddThh:mm:ss". If omitted, the request
+        will default to current time
         interval: {int: 1 to 1440}: Sets the length of each time bar in the response in minutes.
         If omitted, the request will default to 1 minute
         duration: time period of data (in days). If omitted, the request will default to 140 days
         tz: timezone. If omitted, 'Asia/Ho_Chi_Minh' will be used.
     """
-    payload = {'tickers': tickers, 'eventTypes': eventTypes, 'start_datetime': start_datetime,
-               'end_datetime': end_datetime}
+    payload = {
+        "tickers": tickers,
+        "eventTypes": eventTypes,
+        "start_datetime": start_datetime,
+        "end_datetime": end_datetime,
+    }
     payload.update(kwargs)
-    r = requests.get('http://172.25.4.3:5555/getBar', params=payload)
-    data = r.json()
+    r = requests.get("http://172.25.4.3:5555/getBar", params=payload)
+    data: Any = r.json()
 
     res = pd.DataFrame(data)
     res.time = pd.to_datetime(res.time)
-    tz = kwargs.get('tz', 'Asia/Ho_Chi_Minh')
+    tz = kwargs.get("tz", "Asia/Ho_Chi_Minh")
 
     data = {}
     for typ in res.type.unique():
         data[typ] = (
             res[res.type == typ]
-            .drop(columns='type')
-            .set_index(['ticker', 'time'])
+            .drop(columns="type")
+            .set_index(["ticker", "time"])
             .unstack(level=0)
             .rename_axis(index=None, columns=[None, None])
             .swaplevel(0, 1, axis=1)
@@ -50,13 +62,12 @@ def get_bar_data_by_ticker(tickers, eventTypes, start_datetime, end_datetime, **
             .reindex(columns=utils.flatten(res.head().columns), level=1)
         )
 
-    return data
+    return cast(dict[Any, pd.DataFrame], data)
 
 
-if __name__ == '__main__':
-    tickers = ['LGC VM Equity']
-    eventTypes = ['TRADE']
-    start_datatime = '2023-12-20T14:15:00'
-    end_datetime = '2023-12-22T14:46:00'
+if __name__ == "__main__":
+    tickers = ["LGC VM Equity"]
+    eventTypes = ["TRADE"]
+    start_datatime = "2023-12-20T14:15:00"
+    end_datetime = "2023-12-22T14:46:00"
     data = get_bar_data_by_ticker(tickers, eventTypes, start_datatime, end_datetime)
-

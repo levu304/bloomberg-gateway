@@ -1,2 +1,57 @@
 [tool.uv.workspace]
 members = ["Bloomberg_API", "Handle_BB_API"]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "mypy",
+    "pandas-stubs==1.5.3.230321",
+    "ruff",
+    "pre-commit",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["Bloomberg_API", "Handle_BB_API"]
+# blpapi-dependent / live-session scripts: excluded from the measured surface (design D4).
+omit = [
+    "*/blp1.py",
+    "*/process.py",
+    "*/async_handler.py",
+    "*/stock_info.py",
+    "*/stock_info_1.py",
+    "*/script.py",
+    "*/test.py",
+]
+
+[tool.coverage.report]
+fail_under = 70
+show_missing = true
+
+[tool.mypy]
+strict = true
+python_version = "3.9"
+mypy_path = "Bloomberg_API"
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = "requests"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "nest_asyncio"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "waitress"
+ignore_missing_imports = true

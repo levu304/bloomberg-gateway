@@ -1,11 +1,15 @@
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from typing import Any, Union
+
 import blpapi
+import numpy as np
 from blpapi import Names
 
-from collections import OrderedDict
-import numpy as np
 
-
-def rec_events(session, func, **kwargs):
+def rec_events(
+    session: blpapi.Session, func: Callable[..., Iterator[Any]], **kwargs: Any
+) -> Iterator[Any]:
     """
     Receive events received from Bloomberg
     Args:
@@ -16,7 +20,7 @@ def rec_events(session, func, **kwargs):
     """
     timeout_counts = 0
     responses = [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]
-    timeout = kwargs.pop('timeout', 500)
+    timeout = kwargs.pop("timeout", 500)
 
     while True:
         ev = session.nextEvent(timeout=timeout)
@@ -32,11 +36,11 @@ def rec_events(session, func, **kwargs):
                 break
         else:
             for _ in ev:
-                if getattr(ev, 'messageType', lambda: None)() \
-                        == blpapi.Name("SessionTerminated"): break
+                if getattr(ev, "messageType", lambda: None)() == blpapi.Name("SessionTerminated"):
+                    break
 
 
-def process_ref(msg: blpapi.message.Message, **kwargs) -> dict:
+def process_ref(msg: blpapi.message.Message, **kwargs: Any) -> Iterator[OrderedDict[str, Any]]:
     """
     Process reference messages from Bloomberg
     Args:
@@ -45,33 +49,36 @@ def process_ref(msg: blpapi.message.Message, **kwargs) -> dict:
         dict
     """
     data = None
-    if msg.hasElement('securityData'):
-        data = msg.getElement('securityData')
-    elif msg.hasElement('data') and \
-            msg.getElement('data').hasElement('securityData'):
-        data = msg.getElement('data').getElement('securityData')
-    if not data: return iter([])
+    if msg.hasElement("securityData"):
+        data = msg.getElement("securityData")
+    elif msg.hasElement("data") and msg.getElement("data").hasElement("securityData"):
+        data = msg.getElement("data").getElement("securityData")
+    if not data:
+        return iter([])  # type: ignore[return-value]  # early exit; for-loop callers discard the value
 
     for sec in data.values():
-        ticker = sec.getElement('security').getValue()
-        for fld in sec.getElement('fieldData').elements():
-            info = [('ticker', ticker), ('field', str(fld.name()))]
+        ticker = sec.getElement("security").getValue()
+        for fld in sec.getElement("fieldData").elements():
+            info = [("ticker", ticker), ("field", str(fld.name()))]
             if fld.isArray():
                 for item in fld.values():
-                    yield OrderedDict(info + [
-                        (
-                            str(elem.name()),
-                            None if elem.isNull() else elem.getValue()
-                        )
-                        for elem in item.elements()
-                    ])
+                    yield OrderedDict(
+                        info
+                        + [
+                            (str(elem.name()), None if elem.isNull() else elem.getValue())
+                            for elem in item.elements()
+                        ]
+                    )
             else:
-                yield OrderedDict(info + [
-                    ('value', None if fld.isNull() else fld.getValue()),
-                ])
+                yield OrderedDict(
+                    info
+                    + [
+                        ("value", None if fld.isNull() else fld.getValue()),
+                    ]
+                )
 
 
-def elemValue(element):
+def elemValue(element: blpapi.Element) -> Any:
     """
     Get value from element
 
@@ -94,7 +101,7 @@ def elemValue(element):
     return value
 
 
-def checkFailures(session):
+def checkFailures(session: blpapi.Session) -> None:
     """Checks failure events published by the session."""
 
     # Note that the loop uses 'session.tryNextEvent' as all events have
@@ -111,7 +118,7 @@ def checkFailures(session):
                 return
 
 
-def processGenericMessage(eventType, message):
+def processGenericMessage(eventType: int, message: blpapi.Message) -> Union[str, bool]:
     """Prints error information if the 'message' is a failure message."""
 
     messageType = message.messageType()
@@ -122,26 +129,19 @@ def processGenericMessage(eventType, message):
     # session, in which case, applications only need to check session status
     # messages. Applications don't need to handle token or authorization messages
     if eventType == blpapi.Event.SESSION_STATUS:
-        if (
-                messageType == Names.SESSION_TERMINATED
-                or messageType == Names.SESSION_STARTUP_FAILURE
-        ):
+        if messageType == Names.SESSION_TERMINATED or messageType == Names.SESSION_STARTUP_FAILURE:
             return "Session failed to start or terminated"
-            printContactSupportMessage(message)
-            # Session failed to start/terminated
-            return True
     elif eventType == blpapi.Event.SERVICE_STATUS:
         if messageType == Names.SERVICE_OPEN_FAILURE:
             SERVICE_NAME = blpapi.Name("serviceName")
             serviceName = message.getElementAsString(SERVICE_NAME)
             return f"Failed to open {serviceName}"
-            printContactSupportMessage(message)
 
     # Session OK
     return False
 
 
-def processMiscEvents(msg):
+def processMiscEvents(msg: blpapi.Message) -> Union[str, bool]:
     if msg.messageType() == blpapi.Names.SLOW_CONSUMER_WARNING:
         return (
             f"{blpapi.Names.SLOW_CONSUMER_WARNING} - The event queue is "
@@ -150,10 +150,7 @@ def processMiscEvents(msg):
             + "enough. This could lead to ticks being dropped"
             + " (DataLoss).\n"
         )
-        return True
-    elif (
-            msg.messageType() == blpapi.Names.SLOW_CONSUMER_WARNING_CLEARED
-    ):
+    elif msg.messageType() == blpapi.Names.SLOW_CONSUMER_WARNING_CLEARED:
         return (
             f"{blpapi.Names.SLOW_CONSUMER_WARNING_CLEARED} - the event "
             + "queue has shrunk enough that there is no "
@@ -162,7 +159,6 @@ def processMiscEvents(msg):
             + "when SlowConsumerWarning message was delivered, "
             + "it is now safe to continue as normal.\n"
         )
-        return True
     elif msg.messageType() == blpapi.Names.DATA_LOSS:
         print(msg)
         topic = msg.correlationId().value()
@@ -171,13 +167,11 @@ def processMiscEvents(msg):
             + "process events and the event queue is overflowing. "
             + f"Data is lost for topic {topic}.\n"
         )
-        return True
-    
+
     return False
 
-                    
-                    
-def printContactSupportMessage(msg):
+
+def printContactSupportMessage(msg: blpapi.Message) -> None:
     """Prints contact support message."""
 
     # Messages can have associated RequestIds which

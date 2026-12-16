@@ -1,11 +1,10 @@
+from collections.abc import Iterable, Iterator
+from typing import Any, Optional
+
 import pandas as pd
 
-import time
-import pytz
-import datetime
 
-
-def fmt_dt(dt, fmt='%Y-%m-%d') -> str:
+def fmt_dt(dt: Any, fmt: str = "%Y-%m-%d") -> str:
     """
     Format date string
     Args:
@@ -22,7 +21,9 @@ def fmt_dt(dt, fmt='%Y-%m-%d') -> str:
     return pd.Timestamp(dt).strftime(fmt)
 
 
-def flatten(iterable, maps=None, unique=False) -> list:
+def flatten(
+    iterable: Any, maps: Optional[dict[Any, Any]] = None, unique: bool = False
+) -> list[Any]:
     """
     Flatten any array of items to list
     Args:
@@ -45,8 +46,10 @@ def flatten(iterable, maps=None, unique=False) -> list:
         >>> flatten(['ab', ['xy', 'zz']], maps={'xy': '0x'})
         ['ab', '0x', 'zz']
     """
-    if iterable is None: return []
-    if maps is None: maps = dict()
+    if iterable is None:
+        return []
+    if maps is None:
+        maps = dict()
 
     if isinstance(iterable, (str, int, float)):
         return [maps.get(iterable, iterable)]
@@ -55,13 +58,12 @@ def flatten(iterable, maps=None, unique=False) -> list:
     return list(set(x)) if unique else x
 
 
-def _to_gen_(iterable):
+def _to_gen_(iterable: Iterable[Any]) -> Iterator[Any]:
     """
     Recursively iterate lists and tuples
     """
-    from collections.abc import Iterable
-
     for elm in iterable:
         if isinstance(elm, Iterable) and not isinstance(elm, (str, bytes)):
             yield from _to_gen_(elm)
-        else: yield elm
+        else:
+            yield elm

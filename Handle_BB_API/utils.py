@@ -1,10 +1,11 @@
+from collections.abc import Iterable, Iterator
+from typing import Any, Optional
 
-def _to_gen_(iterable):
+
+def _to_gen_(iterable: Iterable[Any]) -> Iterator[Any]:
     """
     Recursively iterate lists and tuples
     """
-    from collections.abc import Iterable
-
     for elm in iterable:
         if isinstance(elm, Iterable) and not isinstance(elm, (str, bytes)):
             yield from _to_gen_(elm)
@@ -12,7 +13,9 @@ def _to_gen_(iterable):
             yield elm
 
 
-def flatten(iterable, maps=None, unique=False) -> list:
+def flatten(
+    iterable: Any, maps: Optional[dict[Any, Any]] = None, unique: bool = False
+) -> list[Any]:
     """
     Flatten any array of items to list
     Args:
@@ -35,14 +38,13 @@ def flatten(iterable, maps=None, unique=False) -> list:
         >>> flatten(['ab', ['xy', 'zz']], maps={'xy': '0x'})
         ['ab', '0x', 'zz']
     """
-    if iterable is None: return []
-    if maps is None: maps = dict()
+    if iterable is None:
+        return []
+    if maps is None:
+        maps = dict()
 
     if isinstance(iterable, (str, int, float)):
         return [maps.get(iterable, iterable)]
 
     x = [maps.get(item, item) for item in _to_gen_(iterable)]
     return list(set(x)) if unique else x
-
-
-

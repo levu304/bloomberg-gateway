@@ -33,3 +33,34 @@ Supported Python: 3.9-3.11 (`requires-python = ">=3.9"` in both member
 3.12+ needs a `.python-version` plus a re-lock (and pin bumps):
 `pandas==1.5.3` and `aiohttp==3.8.4` have no wheels beyond 3.11, so
 `uv sync` on 3.12/3.13 fails building them from sdist.
+
+## Quality gates
+
+Install the workspace environment (including the root dev dependency group)
+from the repo root:
+
+```
+uv sync
+```
+
+Run the full local gate (ruff check, ruff format, strict mypy, pytest) —
+the same commands CI runs:
+
+```
+uv run pre-commit run --all-files
+```
+
+Or run each check individually:
+
+```
+uv run ruff check
+uv run ruff format --check
+uv run mypy Bloomberg_API Handle_BB_API tests
+uv run pytest --cov
+```
+
+Tests need no Bloomberg terminal: `tests/conftest.py` installs a fake
+`blpapi` module and sets `ENV=test`. Coverage is measured only on the
+terminal-independent surface (`app.py`, `utils.py`, `overrides.py`,
+`Handle_BB_API/*`) with a 70% floor; see `[tool.coverage]` in the root
+`pyproject.toml`.

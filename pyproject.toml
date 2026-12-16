@@ -24,17 +24,17 @@ testpaths = ["tests"]
 [tool.coverage.run]
 source = ["Bloomberg_API", "Handle_BB_API"]
 # Coverage omit ratchet: a module leaves this list in the change adding its
-# behavioral tests when the expanded surface stays >=70% (fail_under below).
-# process.py (99%) and stock_info_1.py (82%) left in core-behavioral-tests.
+# behavioral tests when including it (assessed per module) keeps the
+# expanded surface >=70% (fail_under below).
+# process.py (99%), stock_info_1.py (82%) and async_handler.py (67%;
+# including it keeps the measured surface at 80%) left in
+# core-behavioral-tests.
 # Remaining entries, each with reason and exit criterion:
 # - blp1.py: projected 47% (420 stmts) under tests/test_core.py, measured with
 #   an override rcfile omitting only stock_info.py/script.py/test.py; field/
-#   bulk/market/by-index loop paths still untested. Exit: cover those loops
-#   until including it keeps the total >=70%, then remove this entry.
-# - async_handler.py: projected 67% (150 stmts) by the same measurement;
-#   SESSION/SERVICE_STATUS handler flows still untested. Exit: cover those
-#   flows and remove this entry once the total stays >=70% with it included
-#   (including blp1.py + async_handler.py today drops the total to 69%).
+#   bulk/market/by-index loop paths still untested. Including it alone drops
+#   the total to 69%. Exit: cover those loops until including it keeps the
+#   total >=70%, then remove this entry.
 # - stock_info.py: dead duplicate of stock_info_1.py (issue #22). Exit:
 #   delete the module (issue #22), then remove this entry.
 # - script.py: import-time Bloomberg session (issue #27). Exit: remove the
@@ -43,7 +43,6 @@ source = ["Bloomberg_API", "Handle_BB_API"]
 #   to test. Exit: delete the file, then remove this entry.
 omit = [
     "*/blp1.py",
-    "*/async_handler.py",
     "*/stock_info.py",
     "*/script.py",
     "*/test.py",

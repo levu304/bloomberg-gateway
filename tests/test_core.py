@@ -76,6 +76,12 @@ class ScriptedElement:
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> "ScriptedElement":
+        """Return matching child, or fabricate an empty null element if absent.
+
+        Deliberate fake choice: missing-child access cannot crash here, so
+        missing-element production paths need explicit pins (see
+        ``test_process_ref_missing_security_element_…``).
+        """
         for child in self._children:
             if child._name == elem_name:
                 return child
@@ -245,6 +251,10 @@ class ScriptedMessage:
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> ScriptedElement:
+        """Return matching child, or fabricate an empty null element if absent.
+
+        Same deliberate fabrication as ``ScriptedElement.getElement``.
+        """
         for child in self._children:
             if child._name == elem_name:
                 return child
@@ -585,6 +595,17 @@ def test_process_ref_nested_data_security_data() -> None:
     ]
 
 
+def test_process_ref_missing_security_element_yields_none_ticker() -> None:
+    # Pin fake fabrication: ScriptedElement.getElement returns a null element
+    # for the absent "security" child, so prod reads ticker=None and yields
+    # the field row instead of raising on the missing element.
+    sec = el("sec", children=[el("fieldData", children=[el("PX_LAST", 42)])])
+    msg = ScriptedMessage([el("securityData", children=[sec])])
+    assert list(process_ref(cast(blpapi.Message, msg))) == [
+        {"ticker": None, "field": "PX_LAST", "value": 42}
+    ]
+
+
 def test_elem_value_null_returns_none() -> None:
     assert elemValue(cast(blpapi.Element, el("x", 1, is_null=True))) is None
 
@@ -626,6 +647,30 @@ def test_check_failures_session_terminated_and_empty_queue() -> None:
     )
     checkFailures(cast(blpapi.Session, session))
     assert len(session.try_queue) == 0
+
+
+def test_check_failures_returns_after_first_failure_leaving_trailing_events() -> None:
+    # Prod checkFailures returns on the first truthy classification, so
+    # events queued after SessionTerminated must remain unconsumed.
+    trailing = ScriptedEvent(
+        blpapi.Event.SESSION_STATUS,
+        [ScriptedMessage(message_type="SessionStarted")],
+    )
+    session = ScriptedSession(
+        try_events=[
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionStarted")],
+            ),
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            trailing,
+        ]
+    )
+    checkFailures(cast(blpapi.Session, session))
+    assert list(session.try_queue) == [trailing]
 
 
 def test_failure_classification_generic_message_strings() -> None:
@@ -925,7 +970,31 @@ def test_blp1_start_del_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> N
     assert session.stop_calls == 0
     del api
     gc.collect()
-    assert session.stop_calls >= 1
+    assert session.stop_calls == 1
+
+
+def test_blp1_del_without_start_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Prod __del__ is unconditional: a never-started instance still stops
+    # its session on destruction.
+    session = ScriptedSession(start_result=True)
+    api = _make_api(monkeypatch, session)
+    assert session.start_calls == 0
+    del api
+    gc.collect()
+    assert session.stop_calls == 1
+
+
+def test_blp1_del_failed_init_raises_attribute_error() -> None:
+    # Prod __del__ assumes self.session exists; an instance that never ran
+    # __init__ raises AttributeError from __del__ (CPython would ignore and
+    # merely report it during GC). Call __del__ directly to expose it, then
+    # give the instance a session so real GC cleanup stays silent.
+    api = object.__new__(blp1_module.BloombergApi)
+    with pytest.raises(AttributeError, match="object has no attribute 'session'"):
+        api.__del__()
+    api.session = cast(blpapi.Session, ScriptedSession())
+    del api
+    gc.collect()
 
 
 # --- blp1 historical data -------------------------------------------------------
@@ -1015,10 +1084,9 @@ def test_historical_partial_response_rows_with_stringified_fallback(
     assert ("set", "endDate", "20240102") in request.calls
 
 
-def test_historical_adjust_modes_map_to_request_elements(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cases: list[tuple[str, dict[str, bool]]] = [
+@pytest.mark.parametrize(
+    "adjust,expected",
+    [
         (
             "all",
             {
@@ -1051,20 +1119,23 @@ def test_historical_adjust_modes_map_to_request_elements(
                 "adjustmentSplit": False,
             },
         ),
-    ]
-    for adjust, expected in cases:
-        session = ScriptedSession([ScriptedEvent(blpapi.Event.RESPONSE)])
-        api = _make_api(monkeypatch, session)
-        api.get_historical_data(
-            ["ACB VN Equity"],
-            ["PX_LAST"],
-            "20240101",
-            "20240102",
-            adjust=adjust,
-        )
-        values = _only_request(session).set_values()
-        actual = {key: values[key] for key in expected}
-        assert actual == expected, adjust
+    ],
+)
+def test_historical_adjust_modes_map_to_request_elements(
+    monkeypatch: pytest.MonkeyPatch, adjust: str, expected: dict[str, bool]
+) -> None:
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.RESPONSE)])
+    api = _make_api(monkeypatch, session)
+    api.get_historical_data(
+        ["ACB VN Equity"],
+        ["PX_LAST"],
+        "20240101",
+        "20240102",
+        adjust=adjust,
+    )
+    values = _only_request(session).set_values()
+    actual = {key: values[key] for key in expected}
+    assert actual == expected
 
 
 def test_historical_df_true_returns_empty_dataframe_issue19(
@@ -1386,6 +1457,9 @@ def _make_handler(kind: str, start: Optional[str], end: Optional[str]) -> Any:
 def test_process_time_both_start_and_end(kind: str) -> None:
     handler = _make_handler(kind, "2024-01-01T09:00:00", "2024-01-01T10:00:00")
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
+    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
+    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    assert handler.start_date_time.utcoffset().total_seconds() == 7 * 3600
     assert "Asia/Ho_Chi_Minh" in str(handler.start_date_time.tzinfo)
 
 
@@ -1393,12 +1467,18 @@ def test_process_time_both_start_and_end(kind: str) -> None:
 def test_process_time_only_start_derives_end(kind: str) -> None:
     handler = _make_handler(kind, "2024-01-01T09:00:00", None)
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
+    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
+    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    assert handler.start_date_time.utcoffset().total_seconds() == 7 * 3600
 
 
 @pytest.mark.parametrize("kind", ["tick", "bar"])
 def test_process_time_only_end_derives_start(kind: str) -> None:
     handler = _make_handler(kind, None, "2024-01-01T10:00:00")
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
+    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
+    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    assert handler.end_date_time.utcoffset().total_seconds() == 7 * 3600
 
 
 @pytest.mark.parametrize("kind", ["tick", "bar"])
@@ -1420,9 +1500,9 @@ def _reset_async_session(
     events: list[ScriptedEvent],
     start_async_result: bool = True,
 ) -> None:
-    ScriptedAsyncSession.events_to_drive = events
-    ScriptedAsyncSession.start_async_result = start_async_result
-    ScriptedAsyncSession.instances = []
+    monkeypatch.setattr(ScriptedAsyncSession, "events_to_drive", events)
+    monkeypatch.setattr(ScriptedAsyncSession, "start_async_result", start_async_result)
+    monkeypatch.setattr(ScriptedAsyncSession, "instances", [])
     monkeypatch.setattr(blpapi, "Session", ScriptedAsyncSession)
 
 

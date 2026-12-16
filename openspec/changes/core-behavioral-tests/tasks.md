@@ -37,7 +37,7 @@
 
 ## 7. Full gate integration
 
-- [x] 7.1 Run the full local gate from the repo root: `uv run ruff check`, `uv run ruff format --check`, `uv run mypy` (strict, per `pyproject.toml`), `uv run pytest --cov`; verify all pass with no skips hiding the new tests.
+- [x] 7.1 Run the full local gate from the repo root: `uv run ruff check`, `uv run ruff format --check`, `uv run mypy Bloomberg_API Handle_BB_API tests` (strict CI form; bare `uv run mypy` has no target configured in `pyproject.toml`), `uv run pytest --cov`; verify all pass with no skips hiding the new tests.
 - [x] 7.2 Verify no production behavior changed: `git diff --stat` shows changes only under `tests/` and root `pyproject.toml` (plus this change's OpenSpec artifacts); verify no file under `Bloomberg_API/` or `Handle_BB_API/` is modified.
 
 ## Workflow follow-up

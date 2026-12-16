@@ -73,9 +73,9 @@ Static analysis result does not depend on the matrix interpreter, so pyscn runs 
 
 Locally, pyscn joins the documented gate command and the pre-commit local hooks (following the existing mypy/pytest `language: system` + `always_run` pattern). If the spike measures a runtime that makes commit-time checks impractical (working threshold: >60s on this codebase), the hook entry is dropped and the `Commits run the gate locally` delta is narrowed in the same change before merge; CI enforcement is unaffected.
 
-### D4. All default analyses on; `di` off
+### D4. Gated analyses on; `di` off; clones/class-design reported only
 
-`pyscn check` runs with complexity, dead code, clones, dependencies/architecture, and class-design analyses enabled (exact `--select` names confirmed against the pinned version's `--help` during the spike). The opt-in `di` analysis stays off: this codebase wires the Flask app and Bloomberg session by hand, so DI anti-pattern findings are expected noise until the pattern is adopted deliberately.
+`pyscn check` runs with complexity, dead code, and dependencies as failing analyses (exact `--select` names confirmed against the pinned version's `--help` during the spike). Clones and class design (cbo/lcom) are reported only: in pyscn 1.33.4 `check` cannot select cbo/lcom/hotspots and reports clones as warning-only, so those analyses run under `pyscn analyze` for local investigation (see Spike Results). The opt-in `di` analysis stays off: this codebase wires the Flask app and Bloomberg session by hand, so DI anti-pattern findings are expected noise until the pattern is adopted deliberately.
 
 Alternative: start with complexity + dead code only (selective gate). Rejected by the chosen direction (full gate); the baseline mechanism (D5) is what makes full enforcement survivable on legacy code, not a reduced select list.
 
@@ -102,7 +102,7 @@ The gate then fails on any finding beyond thresholds outside the baseline, inclu
 - [False positives on decorator-registered Flask routes, dynamic Bloomberg dispatch, `__main__` probes] → Baseline entries with reasons; dead-code severity kept at the tool default unless spike data justifies raising it. GitNexus remains the authority for call-graph impact; pyscn dead-code findings are advisory evidence, deletions stay separate changes.
 - [Overlap: pyscn dependency/community analysis vs GitNexus graph] → Accepted duplication. GitNexus needs a built index and answers impact questions; pyscn runs from source in CI with zero setup and catches import cycles at gate time. If they disagree, GitNexus wins for refactor safety, pyscn wins for gate pass/fail, and the discrepancy is a finding, not a silent override.
 - [New single-vendor tool, fast-moving releases] → MIT license, pinned version, config in-repo; removal cost is deleting one dev dependency and one CI job. No runtime or data dependency is created.
-- [Intel Mac developers cannot install the wheel] → Documented `brew install pyscn` / `go install` fallback for local runs; CI and Apple Silicon are unaffected. Local parity on Intel is best-effort until pyscn ships an Intel wheel again.
+- [Intel Mac developers cannot install the wheel] → The unconditional locked dev dependency makes `uv sync` fail for the whole dev group on macOS x86_64 (no matching wheel, no sdist), not only the pyscn invocation. Mitigation: platform marker excluding darwin/x86_64 from the dev dependency, plus documented `brew install pyscn` / `go install` fallback and pre-commit hook skip for local runs; CI and Apple Silicon are unaffected. Until the marker lands (task 5.1), Intel local parity with CI is broken, not merely best-effort.
 - [Pre-commit runtime grows] → D3 working threshold; hook entry dropped if spike runtime exceeds it.
 
 ## Migration Plan

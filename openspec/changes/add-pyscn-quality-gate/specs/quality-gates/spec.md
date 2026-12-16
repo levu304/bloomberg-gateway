@@ -2,9 +2,9 @@
 
 ## ADDED Requirements
 
-### Requirement: Static analysis gates dead code, duplication, complexity, coupling, and cycles
+### Requirement: Static analysis gates complexity, dead code, and dependency cycles
 
-The gate SHALL run pyscn static analysis over all first-party Python code (`Bloomberg_API`, `Handle_BB_API`, `tests`) with every default analysis enabled (dead code, clones, complexity, hotspots, dependencies, class design). A finding beyond the configured thresholds and outside the documented baseline SHALL fail the gate and report the file, symbol, analysis, and measured value.
+The gate SHALL run pyscn static analysis over all first-party Python code (`Bloomberg_API`, `Handle_BB_API`, `tests`). Complexity, dead code, and dependency findings beyond the configured thresholds and outside the documented baseline SHALL fail the gate and report the file, symbol, analysis, and measured value. Clone and class-design (CBO/LCOM) findings do not fail the gate in pyscn 1.33.4 and SHALL NOT be represented as gated.
 
 #### Scenario: New overly complex function
 
@@ -19,11 +19,11 @@ The gate SHALL run pyscn static analysis over all first-party Python code (`Bloo
 #### Scenario: Duplicated logic copied into a new module
 
 - **WHEN** a pull request adds code that duplicates existing first-party code beyond the configured clone threshold
-- **THEN** the gate fails and reports the cloned fragments
+- **THEN** the gate reports the cloned fragments; the run does not fail on clones alone in pyscn 1.33.4
 
 ### Requirement: Legacy findings are baselined with reasons and exit criteria
 
-Findings that exist in legacy code at adoption time SHALL be handled through an explicit baseline: each module excluded from an analysis, and each threshold relaxed to accommodate existing code, SHALL carry a documented reason and exit criterion in the committed configuration. The gate SHALL fail on findings beyond the baseline, including new findings of a type that legacy code still carries.
+Findings that exist in legacy code at adoption time SHALL be handled through an explicit baseline: each module excluded from an analysis, and each threshold relaxed to accommodate existing code, SHALL carry a documented reason and exit criterion in the committed configuration. The gate SHALL fail on gated-analysis findings beyond the baseline, including new findings of a type that legacy code still carries.
 
 #### Scenario: Reviewer inspects a baseline entry
 

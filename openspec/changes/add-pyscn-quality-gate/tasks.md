@@ -26,3 +26,11 @@
 - [x] 4.2 Negative check: temporarily add a function exceeding the configured max complexity and confirm `pyscn check` fails naming it; revert. Temporarily introduce a circular import between first-party modules and confirm `pyscn check` fails reporting the cycle; revert. Ensure no temporary files remain.
 - [x] 4.3 Confirm scope: `git diff` shows no production-code changes under `Bloomberg_API` or `Handle_BB_API`, and no floating-version install (`@latest`, unpinned `uvx`/`pipx`) anywhere in CI or hook configuration.
 - [x] 4.4 Run `openspec validate --change add-pyscn-quality-gate` and `openspec status --change add-pyscn-quality-gate --json`; validation passes and all artifacts report `done`.
+
+## 5. Review fixes (PR #49 code review, 2026-12-16)
+
+- [x] 5.1 Add platform marker to pyscn dev dependency excluding macOS x86_64; relock `uv.lock`; document Intel hook skip + brew fallback in README. Verify resolution for x86_64-apple-darwin succeeds without pyscn.
+- [x] 5.2 Remove `clones` from `--select` in CI job, pre-commit hook, README (or annotate informational); fix pyproject comment calling clones part of failing gate.
+- [x] 5.3 Annotate `[tool.pyscn.cbo]`/`[lcom]` sections analyze-only, not gated.
+- [x] 5.4 Narrow `exclude_patterns` `**/blpapi/**` to `Bloomberg_API/blpapi/**`.
+- [x] 5.5 File follow-up issue: refactor complexity hotspots to ≤10, then restore `max_complexity = 10`; link from pyproject baseline comment. Attach osv-audit note for pyscn binary wheel. (Filed as issue #50.)

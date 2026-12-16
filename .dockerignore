@@ -97,3 +97,11 @@ docker-volumes/
 # ==============================
 docs/
 README.md
+
+# ==============================
+# Tooling / agent config (not needed in image)
+# ==============================
+openspec/
+.agents/
+.serena/
+.opencode/

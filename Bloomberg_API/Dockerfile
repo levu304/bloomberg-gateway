@@ -1,11 +1,28 @@
-FROM debian:11-slim AS build
+FROM debian:12-slim AS build
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /uvx /bin/
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=0
+
 RUN apt-get update && \
-    apt-get install --no-install-suggests --no-install-recommends --yes python3-venv gcc libpython3-dev && \
-    python3 -m venv /venv && \
-    /venv/bin/pip install --upgrade pip setuptools wheel
+    apt-get install --no-install-suggests --no-install-recommends --yes python3 python3-venv && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
-COPY . .
-RUN /venv/bin/pip install -r requirements.txt
-RUN /venv/bin/pip install numpy
-RUN /venv/bin/pip install --index-url=https://blpapi.bloomberg.com/repository/releases/python/simple blpapi
-CMD ["/venv/bin/python3", "app.py"]
+
+COPY pyproject.toml uv.lock ./
+COPY Bloomberg_API/pyproject.toml ./Bloomberg_API/pyproject.toml
+COPY Handle_BB_API/pyproject.toml ./Handle_BB_API/pyproject.toml
+RUN uv sync --locked --no-dev --no-install-project
+
+COPY Bloomberg_API ./Bloomberg_API
+
+ARG BLPAPI_VERSION=3.26.11.1
+RUN uv pip install --python /app/.venv/bin/python \
+    --index-url https://blpapi.bloomberg.com/repository/releases/python/simple \
+    "blpapi==${BLPAPI_VERSION}"
+
+WORKDIR /app/Bloomberg_API
+CMD ["/app/.venv/bin/python3", "app.py"]

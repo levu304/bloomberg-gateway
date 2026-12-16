@@ -18,6 +18,9 @@ Run the service:
 cd Bloomberg_API && uv run python app.py
 ```
 
+`ENV` is optional and defaults to `development` when unset; no env file is
+required. See `Bloomberg_API/.env.example` for the recognized values.
+
 Add a dependency to a workspace member (this updates that member's
 `pyproject.toml` and `uv.lock`):
 

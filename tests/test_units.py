@@ -207,3 +207,16 @@ def test_validate_intraday_window_range_bound() -> None:
     overrides.validate_intraday_window(
         {"start_datetime": "soon", "end_datetime": "2024-03-01T00:00:00"}
     )
+
+
+def test_resolve_env_defaults_to_development_unless_production() -> None:
+    # WHY: fresh clones have no ENV and no .env.development; importing app/blp1 must
+    # not crash, and only the exact production value may switch behavior.
+    assert bb_utils.resolve_env({}) == "development"
+    assert bb_utils.resolve_env({"ENV": ""}) == "development"
+    assert bb_utils.resolve_env({"ENV": None}) == "development"
+    assert bb_utils.resolve_env({"ENV": "development"}) == "development"
+    assert bb_utils.resolve_env({"ENV": "test"}) == "development"
+    assert bb_utils.resolve_env({"ENV": "staging"}) == "development"
+    assert bb_utils.resolve_env({"ENV": "productionn"}) == "development"
+    assert bb_utils.resolve_env({"ENV": "production"}) == "production"

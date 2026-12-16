@@ -1,7 +1,12 @@
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Optional
 
 import pandas as pd
+
+
+def resolve_env(config: Mapping[str, Any]) -> str:
+    # Exact "production" only; unset/empty/unknown fall back to development (issue #10).
+    return "production" if config.get("ENV") == "production" else "development"
 
 
 def fmt_dt(dt: Any, fmt: str = "%Y-%m-%d") -> str:

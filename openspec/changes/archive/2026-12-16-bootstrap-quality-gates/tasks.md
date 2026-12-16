@@ -44,7 +44,7 @@
 ## 8. Integration
 
 - [x] 8.1 Run the full local gate from a clean clone (`uv sync`, `uv run pre-commit run --all-files`) and verify it matches CI results on the same commit.
-- [ ] 8.2 Mark the `quality-gates` job as a required status check on `main`; verify a PR with a deliberately failing gate cannot merge (close the probe PR afterwards).
+- [x] 8.2 Mark the `quality-gates` job as a required status check on `main`; verify a PR with a deliberately failing gate cannot merge (close the probe PR afterwards).
 
 ## Workflow follow-up
 

@@ -74,6 +74,7 @@ class ScriptedElement:
         return self.getElement(str(elem_name)).getValueAsString()
 
     def hasElement(self, elem_name: str) -> bool:
+        elem_name = str(elem_name)
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> "ScriptedElement":
@@ -83,6 +84,7 @@ class ScriptedElement:
         missing-element production paths need explicit pins (see
         ``test_process_ref_missing_security_element_…``).
         """
+        elem_name = str(elem_name)
         for child in self._children:
             if child._name == elem_name:
                 return child
@@ -109,6 +111,7 @@ class ScriptedElement:
         return child
 
     def setElement(self, elem_name: str, value: Any) -> None:
+        elem_name = str(elem_name)
         self.set_calls.append((elem_name, value))
         self._children.append(ScriptedElement(elem_name, value))
 
@@ -192,13 +195,16 @@ class FakeRequest:
         self.calls: list[tuple[str, str, Any]] = []
         self._elements: dict[str, ScriptedElement] = {}
 
-    def set(self, name: str, value: Any) -> None:
-        self.calls.append(("set", name, value))
+    def set(self, name: blpapi.Name, value: Any) -> None:
+        assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
+        self.calls.append(("set", str(name), value))
 
-    def append(self, name: str, value: Any) -> None:
-        self.calls.append(("append", name, value))
+    def append(self, name: blpapi.Name, value: Any) -> None:
+        assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
+        self.calls.append(("append", str(name), value))
 
     def getElement(self, name: str) -> ScriptedElement:
+        name = str(name)
         if name not in self._elements:
             self._elements[name] = ScriptedElement(name)
         return self._elements[name]
@@ -228,6 +234,7 @@ class ScriptedMessage:
         correlation_value: Any = None,
         element_as_string: Optional[Mapping[str, str]] = None,
         request_id: Any = None,
+        has_correlation_id: bool = True,
     ) -> None:
         self._children: list[ScriptedElement] = list(children) if children else []
         self._message_type = message_type
@@ -238,6 +245,7 @@ class ScriptedMessage:
             dict(element_as_string) if element_as_string else {}
         )
         self._request_id = request_id
+        self._has_correlation_id = has_correlation_id
 
     def messageType(self) -> blpapi.Name:
         return blpapi.Name(self._message_type)
@@ -249,6 +257,7 @@ class ScriptedMessage:
         return self._payload[key]
 
     def hasElement(self, elem_name: str) -> bool:
+        elem_name = str(elem_name)
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> ScriptedElement:
@@ -256,6 +265,7 @@ class ScriptedMessage:
 
         Same deliberate fabrication as ``ScriptedElement.getElement``.
         """
+        elem_name = str(elem_name)
         for child in self._children:
             if child._name == elem_name:
                 return child
@@ -267,7 +277,9 @@ class ScriptedMessage:
             return self._element_as_string[key]
         return self.getElement(key).getValueAsString()
 
-    def correlationId(self) -> blpapi.CorrelationId:
+    def correlationId(self) -> Optional[blpapi.CorrelationId]:
+        if not self._has_correlation_id:
+            return None
         return blpapi.CorrelationId(self._correlation_value)
 
     def correlationIds(self) -> list[blpapi.CorrelationId]:
@@ -321,6 +333,8 @@ class ScriptedSession:
         self._try_error = try_error
         self._stop_error = stop_error
         self.sent_requests: list[Any] = []
+        self.subscribe_calls: list[Any] = []
+        self.unsubscribe_calls: list[Any] = []
         self.start_calls = 0
         self.start_async_calls = 0
         self.stop_calls = 0
@@ -372,6 +386,12 @@ class ScriptedSession:
             self.services[service_name] = ScriptedService()
         return self.services[service_name]
 
+    def subscribe(self, subscriptions: Any) -> None:
+        self.subscribe_calls.append(subscriptions)
+
+    def unsubscribe(self, subscriptions: Any) -> None:
+        self.unsubscribe_calls.append(subscriptions)
+
     def sendRequest(self, request: Any) -> None:
         if self._send_error is not None:
             raise self._send_error
@@ -384,8 +404,9 @@ class ScriptedSession:
 class TickItem(dict[str, Any]):
     """Tick payload item: dict access plus ``getElementAsString`` (tick handler)."""
 
-    def getElementAsString(self, elem_name: str) -> str:
-        return str(self[elem_name])
+    def getElementAsString(self, elem_name: Any) -> str:
+        assert isinstance(elem_name, blpapi.Name), f"expected Name, got {type(elem_name).__name__}"
+        return str(self[str(elem_name)])
 
 
 class ScriptedAsyncSession:
@@ -928,6 +949,28 @@ def test_failure_classification_misc_event_strings() -> None:
     assert "DataLoss" in loss_result
     assert "ACB-topic" in loss_result
     assert processMiscEvents(cast(blpapi.Message, ScriptedMessage(message_type="OK"))) is False
+
+
+def test_process_misc_events_data_loss_without_correlation_id_reports_none_topic() -> None:
+    loss = ScriptedMessage(message_type="DataLoss", has_correlation_id=False)
+    result = processMiscEvents(cast(blpapi.Message, loss))
+    assert isinstance(result, str)
+    assert "DataLoss" in result
+    assert "lost for topic None" in result
+
+
+def test_get_market_data_without_correlation_id_yields_none_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = ScriptedMessage(children=[el("PX_LAST", 10.5)], has_correlation_id=False)
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.SUBSCRIPTION_DATA, [message])])
+    api = _make_api(monkeypatch, session)
+    rows = api.get_market_data("ACB VN Equity", ["PX_LAST"], info="PX_LAST")
+    row = next(rows)
+    assert row == {"TICKER": None, "FIELD": "PX_LAST", "PX_LAST": 10.5}
+    cast(Any, rows).close()
+    assert len(session.subscribe_calls) == 1
+    assert len(session.unsubscribe_calls) == 1
 
 
 def test_print_contact_support_message(capsys: pytest.CaptureFixture[str]) -> None:

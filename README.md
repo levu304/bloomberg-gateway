@@ -28,10 +28,12 @@ Add a dependency to a workspace member (this updates that member's
 uv add --package bloomberg-api <package>
 ```
 
-`blpapi` is not in the lock; it is installed only inside the Docker image
-(see `Bloomberg_API/Dockerfile`).
+`blpapi==3.26.11.1` is in the lock, sourced from Bloomberg's package index
+via an explicit index in `Bloomberg_API/pyproject.toml`; `uv sync` (including
+the Docker image build) installs it from `uv.lock`. Tests never import the
+real package: `tests/conftest.py` injects a fake before any app import.
 
-Supported Python: 3.9-3.11 (`requires-python = ">=3.9"` in both member
+Supported Python: 3.10-3.11 (`requires-python = ">=3.10,<3.12"` in both member
 `pyproject.toml` files; 3.11 verified locally and in the Docker image).
 3.12+ needs a `.python-version` plus a re-lock (and pin bumps):
 `pandas==1.5.3` and `aiohttp==3.8.4` have no wheels beyond 3.11, so

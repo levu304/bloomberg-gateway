@@ -71,12 +71,12 @@ class BloombergApi(object):
 
             request = apifldsService.createRequest("FieldSearchRequest")
 
-            request.set("searchSpec", search_spec)
-            _exclude = request.getElement("include")
+            request.set(blpapi.Name("searchSpec"), search_spec)
+            _exclude = request.getElement(blpapi.Name("include"))
             # _exclude.setElement('productType','Equity')
             # _exclude.setElement("fieldType", "Static")
 
-            request.set("returnFieldDocumentation", False)
+            request.set(blpapi.Name("returnFieldDocumentation"), False)
 
             self.session.sendRequest(request)
 
@@ -188,16 +188,16 @@ class BloombergApi(object):
 
         req = svc.createRequest("ReferenceDataRequest")
         for ticker in tickers:
-            req.append("securities", ticker)
+            req.append(blpapi.Name("securities"), ticker)
 
         for field in flds:
-            req.append("fields", field)
+            req.append(blpapi.Name("fields"), field)
 
-        ovrds = req.getElement("overrides")
+        ovrds = req.getElement(blpapi.Name("overrides"))
         for ovrd_fld, ovrd_val in proc_ovrds(**kwargs):
             ovrd = ovrds.appendElement()
-            ovrd.setElement("fieldId", ovrd_fld)
-            ovrd.setElement("value", ovrd_val)
+            ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
+            ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
         try:
             self.session.sendRequest(req)
@@ -261,16 +261,16 @@ class BloombergApi(object):
 
         req = svc.createRequest("ReferenceDataRequest")
         for ticker in tickers:
-            req.append("securities", ticker)
+            req.append(blpapi.Name("securities"), ticker)
 
         for field in flds:
-            req.append("fields", field)
+            req.append(blpapi.Name("fields"), field)
 
-        ovrds = req.getElement("overrides")
+        ovrds = req.getElement(blpapi.Name("overrides"))
         for ovrd_fld, ovrd_val in proc_ovrds(**kwargs):
             ovrd = ovrds.appendElement()
-            ovrd.setElement("fieldId", ovrd_fld)
-            ovrd.setElement("value", ovrd_val)
+            ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
+            ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
         try:
             self.session.sendRequest(req)
@@ -326,11 +326,11 @@ class BloombergApi(object):
             tickers = [tickers]
         ticker: Optional[str]
         for ticker in tickers:
-            request.append("securities", ticker)
+            request.append(blpapi.Name("securities"), ticker)
         if isinstance(fields, str):
             fields = [fields]
         for fld in fields:
-            request.append("fields", fld)
+            request.append(blpapi.Name("fields"), fld)
 
         adjust = kwargs.pop("adjust", "all")
         df = kwargs.pop("df", False)
@@ -344,11 +344,11 @@ class BloombergApi(object):
                 kwargs["CshAdjAbnormal"] = "abn" in adjust or "dvd" in adjust
                 kwargs["CapChg"] = "split" in adjust
 
-        request.set("startDate", start_date)
-        request.set("endDate", end_date)
+        request.set(blpapi.Name("startDate"), start_date)
+        request.set(blpapi.Name("endDate"), end_date)
 
         for elem_name, elem_val in proc_elms(**kwargs):
-            request.set(elem_name, elem_val)
+            request.set(blpapi.Name(elem_name), elem_val)
 
         try:
             # Send the request
@@ -362,32 +362,36 @@ class BloombergApi(object):
 
                 if ev.eventType() in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
                     for msg in ev:
-                        if not msg.hasElement("securityData"):
+                        if not msg.hasElement(blpapi.Name("securityData")):
                             continue
-                        security = msg.getElement("securityData")
+                        security = msg.getElement(blpapi.Name("securityData"))
                         ticker = (
-                            security.getElementAsString("security")
-                            if security.hasElement("security")
+                            security.getElementAsString(blpapi.Name("security"))
+                            if security.hasElement(blpapi.Name("security"))
                             else None
                         )
-                        if not security.hasElement("fieldData"):
+                        if not security.hasElement(blpapi.Name("fieldData")):
                             continue
-                        data_fields = security.getElement("fieldData")
+                        data_fields = security.getElement(blpapi.Name("fieldData"))
 
                         for f in data_fields:
                             date_str = (
-                                f.getElement("date").getValueAsString()
-                                if f.hasElement("date")
+                                f.getElement(blpapi.Name("date")).getValueAsString()
+                                if f.hasElement(blpapi.Name("date"))
                                 else None
                             )
                             row: dict[str, Any] = {"ticker": ticker, "date": date_str}
                             for field in fields:
-                                if f.hasElement(field):
+                                if f.hasElement(blpapi.Name(field)):
                                     try:
-                                        row[field] = f.getElement(field).getValueAsString()
+                                        row[field] = f.getElement(
+                                            blpapi.Name(field)
+                                        ).getValueAsString()
                                     except Exception:
                                         # Fall back to generic string of value
-                                        row[field] = str(f.getElement(field).getValue())
+                                        row[field] = str(
+                                            f.getElement(blpapi.Name(field)).getValue()
+                                        )
                             items.append(row)
 
                 if ev.eventType() == blpapi.Event.RESPONSE:
@@ -528,14 +532,15 @@ class BloombergApi(object):
                     try:
                         if processMiscEvents(msg):
                             return
-                        if not msg.hasElement(fld):
+                        if not msg.hasElement(blpapi.Name(fld)):
                             continue
-                        if msg.getElement(fld).isNull():
+                        if msg.getElement(blpapi.Name(fld)).isNull():
                             continue
 
+                        cid = msg.correlationId()
                         yield {
                             **{
-                                "TICKER": msg.correlationId().value(),
+                                "TICKER": cid.value() if cid is not None else None,
                                 "FIELD": fld,
                             },
                             **{
@@ -571,7 +576,7 @@ class BloombergApi(object):
         svc = self.session.getService("//blp/bqlsvc")
 
         request = svc.createRequest("sendQuery")
-        request.set("expression", expression)
+        request.set(blpapi.Name("expression"), expression)
         try:
             self.session.sendRequest(request)
 

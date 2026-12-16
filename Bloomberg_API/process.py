@@ -49,16 +49,18 @@ def process_ref(msg: blpapi.message.Message, **kwargs: Any) -> Iterator[OrderedD
         dict
     """
     data = None
-    if msg.hasElement("securityData"):
-        data = msg.getElement("securityData")
-    elif msg.hasElement("data") and msg.getElement("data").hasElement("securityData"):
-        data = msg.getElement("data").getElement("securityData")
+    if msg.hasElement(blpapi.Name("securityData")):
+        data = msg.getElement(blpapi.Name("securityData"))
+    elif msg.hasElement(blpapi.Name("data")) and msg.getElement(blpapi.Name("data")).hasElement(
+        blpapi.Name("securityData")
+    ):
+        data = msg.getElement(blpapi.Name("data")).getElement(blpapi.Name("securityData"))
     if not data:
         return iter([])  # type: ignore[return-value]  # early exit; for-loop callers discard the value
 
     for sec in data.values():
-        ticker = sec.getElement("security").getValue()
-        for fld in sec.getElement("fieldData").elements():
+        ticker = sec.getElement(blpapi.Name("security")).getValue()
+        for fld in sec.getElement(blpapi.Name("fieldData")).elements():
             info = [("ticker", ticker), ("field", str(fld.name()))]
             if fld.isArray():
                 for item in fld.values():
@@ -161,7 +163,8 @@ def processMiscEvents(msg: blpapi.Message) -> Union[str, bool]:
         )
     elif msg.messageType() == blpapi.Names.DATA_LOSS:
         print(msg)
-        topic = msg.correlationId().value()
+        cid = msg.correlationId()
+        topic = cid.value() if cid is not None else None
         return (
             f"{blpapi.Names.DATA_LOSS} - The application is too slow to "
             + "process events and the event queue is overflowing. "

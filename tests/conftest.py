@@ -1,7 +1,8 @@
 """Test bootstrap: path setup, ENV, and a fake `blpapi` module.
 
-Real `blpapi` is deployment-only (see BLPAPI_VERSION in Bloomberg_API/Dockerfile);
-tests must never import it. The fake is replaced when that version changes.
+Real `blpapi` is lockfile-installed (see `blpapi==3.26.11.1` in
+`Bloomberg_API/pyproject.toml`); tests inject the fake below before any
+app import and must never import the real package.
 """
 
 import os

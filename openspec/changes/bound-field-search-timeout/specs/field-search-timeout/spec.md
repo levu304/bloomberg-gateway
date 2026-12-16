@@ -79,4 +79,4 @@ When a field search raises `ConnectionError` on timeout expiry (by `TIMEOUT` cou
 #### Scenario: Session stop failure does not mask the timeout error
 
 - **WHEN** a field search reaches timeout expiry and stopping the session itself raises an exception
-- **THEN** the field search still raises the timed-out `ConnectionError`, not the stop exception
+- **THEN** the field search still raises the timed-out `ConnectionError`, not the stop exception, and logs the stop failure

@@ -91,7 +91,7 @@ class BloombergApi(object):
                 try:
                     self.session.stop()
                 except Exception:
-                    pass
+                    logger.exception("Failed to stop Bloomberg session on field search timeout")
                 self._started = False
                 raise ConnectionError("Field search timed out waiting for Bloomberg response")
 

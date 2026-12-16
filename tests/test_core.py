@@ -7,6 +7,7 @@ current observable behavior, including known bugs (cited by issue number).
 import asyncio
 import gc
 import json
+import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
@@ -679,15 +680,23 @@ def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
 
 
 def test_field_search_stop_failure_does_not_mask_timeout_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
     session = ScriptedSession(events, stop_error=RuntimeError("stop boom"))
     api = _make_apibb(monkeypatch, session)
-    with pytest.raises(ConnectionError, match="timed out"):
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="timed out"),
+    ):
         api.field_search("volume")
     assert api._started is False
     assert session.stop_calls == 1
+    stop_records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(stop_records) == 1
+    assert stop_records[0].levelno == logging.ERROR
+    assert stop_records[0].exc_info is not None
+    assert stop_records[0].exc_info[0] is RuntimeError
     # Clear the scripted error so GC-time __del__ stop stays silent.
     session._stop_error = None
 

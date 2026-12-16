@@ -1,6 +1,6 @@
 # Tasks
 
-Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4–6 were added after PR #52 code review and completed; task 1.1's queued-RESPONSE assertion is superseded by task 4.2. Section 7 was added after the `c7b8f99` follow-up review and is unchecked. Task 6.1's gate includes `ruff format --check` (added after `c7b8f99` failed the format gate that a lint-only local run missed; fixed in `f22f6af`).
+Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4–6 were added after PR #52 code review and completed; task 1.1's queued-RESPONSE assertion is superseded by task 4.2. Section 7 was added after the `c7b8f99` follow-up review and is complete. Section 8 was added after the `c885baa` review and is unchecked. Task 6.1's gate includes `ruff format --check` (added after `c7b8f99` failed the format gate that a lint-only local run missed; fixed in `f22f6af`).
 
 ## 1. Failing tests for the bounded field-search loop
 
@@ -46,6 +46,11 @@ Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4�
 - [x] 7.2 Pin no-stop on non-expiry exits: assert `session.stop_calls == 0` in the partial+response success test and the `REQUEST_FAILURE` test in `tests/test_core.py`.
 - [x] 7.3 Re-verification: full `pytest`, `ruff check`, `ruff format --check`, `mypy`, and `openspec validate "bound-field-search-timeout" --type change --strict` all pass.
 
+## 8. Stop-failure logging (`c885baa` review)
+
+- [x] 8.1 Replace the silent `pass` in `_raise_timed_out`'s except block (`Bloomberg_API/blp1.py`) with `logger.exception("Failed to stop Bloomberg session on field search timeout")`. Extend `test_field_search_stop_failure_does_not_mask_timeout_error` with `caplog` assertions: an error-level record for the stop failure carrying exception info is emitted, alongside the existing timed-out `ConnectionError` and `_started is False` assertions.
+- [x] 8.2 Re-verification: full `pytest`, `ruff check`, `ruff format --check`, `mypy`, and `openspec validate "bound-field-search-timeout" --type change --strict` all pass.
+
 ## Workflow follow-up
 
-- Sync the `field-search-timeout` delta spec to main specs and archive the change after section 7 completes and implementation review passes, per project config archive guidance.
+- Sync the `field-search-timeout` delta spec to main specs and archive the change after section 8 completes and implementation review passes, per project config archive guidance.

@@ -1,3 +1,5 @@
-# Commits to ignore in git blame (reformat/annotation pass).
+# Commits to ignore in git blame (reformat-only commits).
 # Enable locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
-8abf7bd172abae3ecf272afb890a78e1f4a05858
+# Do not list the bootstrap commit (8abf7bd): it mixes formatting with
+# functional changes, so ignoring it hides real authorship. Re-add the
+# formatting commit hash once formatting lands as its own commit.

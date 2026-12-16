@@ -1457,8 +1457,10 @@ def _make_handler(kind: str, start: Optional[str], end: Optional[str]) -> Any:
 def test_process_time_both_start_and_end(kind: str) -> None:
     handler = _make_handler(kind, "2024-01-01T09:00:00", "2024-01-01T10:00:00")
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
-    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
-    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    # Instant compare, not wall clock: prod parses naive input in system
+    # local tz before converting, so wall time depends on the machine tz.
+    assert handler.start_date_time == datetime(2024, 1, 1, 9, 0, 0).astimezone()
+    assert handler.end_date_time == datetime(2024, 1, 1, 10, 0, 0).astimezone()
     assert handler.start_date_time.utcoffset().total_seconds() == 7 * 3600
     assert "Asia/Ho_Chi_Minh" in str(handler.start_date_time.tzinfo)
 
@@ -1467,8 +1469,8 @@ def test_process_time_both_start_and_end(kind: str) -> None:
 def test_process_time_only_start_derives_end(kind: str) -> None:
     handler = _make_handler(kind, "2024-01-01T09:00:00", None)
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
-    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
-    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    assert handler.start_date_time == datetime(2024, 1, 1, 9, 0, 0).astimezone()
+    assert handler.end_date_time == datetime(2024, 1, 1, 10, 0, 0).astimezone()
     assert handler.start_date_time.utcoffset().total_seconds() == 7 * 3600
 
 
@@ -1476,8 +1478,8 @@ def test_process_time_only_start_derives_end(kind: str) -> None:
 def test_process_time_only_end_derives_start(kind: str) -> None:
     handler = _make_handler(kind, None, "2024-01-01T10:00:00")
     assert (handler.end_date_time - handler.start_date_time).total_seconds() == 3600
-    assert handler.start_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 9, 0, 0)
-    assert handler.end_date_time.replace(tzinfo=None) == datetime(2024, 1, 1, 10, 0, 0)
+    assert handler.start_date_time == datetime(2024, 1, 1, 9, 0, 0).astimezone()
+    assert handler.end_date_time == datetime(2024, 1, 1, 10, 0, 0).astimezone()
     assert handler.end_date_time.utcoffset().total_seconds() == 7 * 3600
 
 

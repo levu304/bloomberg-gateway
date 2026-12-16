@@ -9,7 +9,7 @@
 - Bound the `field_search` event loop so it terminates with `ConnectionError` when no terminal event arrives within a bounded number of `TIMEOUT` events, reusing the timeout-count pattern from `process.rec_events` (`Bloomberg_API/process.py:33-36`).
 - Pass a timeout to `nextEvent()` in `field_search` so waiting is interruptible and observable as `TIMEOUT` events.
 - Bound also covers streams of non-`TIMEOUT` non-terminal events: consecutive non-progress events (neither `PARTIAL_RESPONSE` nor a terminal event) count toward the same `ConnectionError` termination (added after PR #52 review).
-- On timeout expiry, stop the session before raising, so events belonging to the abandoned request cannot contaminate a later search on the same instance (added after PR #52 review).
+- On timeout expiry, stop the session before raising (guarded, so a stop failure cannot mask the timeout error), so events belonging to the abandoned request cannot contaminate a later search on the same instance (added after PR #52 review).
 - Preserve current success behavior: `PARTIAL_RESPONSE` rows are collected as today and terminal `RESPONSE` returns the rows.
 - Preserve current `REQUEST_FAILURE` behavior: the loop ends and collected rows are returned.
 - No public API change: `ApiBB.field_search` signature and `/getFieldSearch` route contract stay unchanged. Timeout-to-`ConnectionError` already surfaces through the route's existing `ConnectionError` handler.

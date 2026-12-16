@@ -75,3 +75,8 @@ When a field search raises `ConnectionError` on timeout expiry (by `TIMEOUT` cou
 
 - **WHEN** a field search raises `ConnectionError` on timeout expiry and a late `RESPONSE` for the abandoned request arrives afterwards
 - **THEN** the session has been stopped, and a later search on the same instance returns no rows carried by that late `RESPONSE`
+
+#### Scenario: Session stop failure does not mask the timeout error
+
+- **WHEN** a field search reaches timeout expiry and stopping the session itself raises an exception
+- **THEN** the field search still raises the timed-out `ConnectionError`, not the stop exception

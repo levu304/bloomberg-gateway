@@ -87,7 +87,11 @@ class BloombergApi(object):
             def _raise_timed_out() -> NoReturn:
                 # Stop discards the abandoned request's queued events so a
                 # later search cannot consume them as its own response.
-                self.session.stop()
+                # Guarded: a stop failure must not mask the timeout error.
+                try:
+                    self.session.stop()
+                except Exception:
+                    pass
                 self._started = False
                 raise ConnectionError("Field search timed out waiting for Bloomberg response")
 

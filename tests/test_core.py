@@ -308,6 +308,7 @@ class ScriptedSession:
         open_service_result: Union[bool, Mapping[str, bool]] = True,
         send_error: Optional[BaseException] = None,
         try_error: Optional[BaseException] = None,
+        stop_error: Optional[BaseException] = None,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
         self.next_event_timeouts: list[Any] = []
@@ -317,6 +318,7 @@ class ScriptedSession:
         self._open_service_result = open_service_result
         self._send_error = send_error
         self._try_error = try_error
+        self._stop_error = stop_error
         self.sent_requests: list[Any] = []
         self.start_calls = 0
         self.start_async_calls = 0
@@ -350,6 +352,8 @@ class ScriptedSession:
 
     def stop(self) -> None:
         self.stop_calls += 1
+        if self._stop_error is not None:
+            raise self._stop_error
         # Real session stop discards queued events for abandoned requests.
         self.queue.clear()
 
@@ -566,6 +570,7 @@ def test_field_search_partial_then_response_returns_all_rows(
         _field_search_row("PX_LAST"),
         _field_search_row("VOLUME"),
     ]
+    assert session.stop_calls == 0
 
 
 def test_field_search_timeouts_below_bound_then_response_returns_rows(
@@ -653,6 +658,7 @@ def test_field_search_partial_response_resets_non_progress_count(
         _field_search_row("PX_LAST"),
         _field_search_row("VOLUME"),
     ]
+    assert session.stop_calls == 0
 
 
 def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
@@ -672,6 +678,20 @@ def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
     assert session.start_calls == 2
 
 
+def test_field_search_stop_failure_does_not_mask_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    session = ScriptedSession(events, stop_error=RuntimeError("stop boom"))
+    api = _make_apibb(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert api._started is False
+    assert session.stop_calls == 1
+    # Clear the scripted error so GC-time __del__ stop stays silent.
+    session._stop_error = None
+
+
 def test_field_search_request_failure_returns_collected_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -686,6 +706,7 @@ def test_field_search_request_failure_returns_collected_rows(
     )
     api = _make_api(monkeypatch, session)
     assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+    assert session.stop_calls == 0
 
 
 # --- process.process_ref / elemValue / failure classification -----------------

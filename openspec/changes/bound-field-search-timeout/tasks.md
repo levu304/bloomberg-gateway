@@ -1,6 +1,6 @@
 # Tasks
 
-Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4–6 were added after PR #52 code review and are unchecked; task 1.1's queued-RESPONSE assertion is superseded by task 4.2.
+Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4–6 were added after PR #52 code review and completed; task 1.1's queued-RESPONSE assertion is superseded by task 4.2. Section 7 was added after the `c7b8f99` follow-up review and is unchecked. Task 6.1's gate includes `ruff format --check` (added after `c7b8f99` failed the format gate that a lint-only local run missed; fixed in `f22f6af`).
 
 ## 1. Failing tests for the bounded field-search loop
 
@@ -37,9 +37,15 @@ Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4�
 
 ## 6. Re-verification
 
-- [x] 6.1 Run the full test suite plus quality gates for touched files (`pytest`, `ruff check`, `mypy` as configured) — verify all pass, including new sections 4–5 tests with no queue-exhaustion `AssertionError`.
+- [x] 6.1 Run the full test suite plus quality gates for touched files (`pytest`, `ruff check`, `ruff format --check`, `mypy` as configured) — verify all pass, including new sections 4–5 tests with no queue-exhaustion `AssertionError`.
 - [x] 6.2 Run `openspec validate "bound-field-search-timeout" --type change --strict` — verify it passes.
+
+## 7. Follow-up review hardening (`c7b8f99` review)
+
+- [x] 7.1 Guard the session stop in `_raise_timed_out` (`Bloomberg_API/blp1.py`): wrap `session.stop()` so a stop failure cannot mask the timeout `ConnectionError`; `_started = False` reset and the raise proceed regardless of stop outcome. Extend `ScriptedSession` with a configurable stop error and add a test: stop raises, search still raises timed-out `ConnectionError` and `_started is False`.
+- [x] 7.2 Pin no-stop on non-expiry exits: assert `session.stop_calls == 0` in the partial+response success test and the `REQUEST_FAILURE` test in `tests/test_core.py`.
+- [x] 7.3 Re-verification: full `pytest`, `ruff check`, `ruff format --check`, `mypy`, and `openspec validate "bound-field-search-timeout" --type change --strict` all pass.
 
 ## Workflow follow-up
 
-- Sync the `field-search-timeout` delta spec to main specs and archive the change after sections 4–6 complete and implementation review passes, per project config archive guidance.
+- Sync the `field-search-timeout` delta spec to main specs and archive the change after section 7 completes and implementation review passes, per project config archive guidance.

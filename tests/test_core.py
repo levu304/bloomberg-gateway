@@ -667,9 +667,7 @@ def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
     assert api._started is False
     # Stale PX_LAST RESPONSE was discarded with the stopped session; the
     # restarted session delivers only the new search's own RESPONSE.
-    session.queue.append(
-        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")])
-    )
+    session.queue.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]))
     assert api.field_search("volume") == [_field_search_row("VOLUME")]
     assert session.start_calls == 2
 

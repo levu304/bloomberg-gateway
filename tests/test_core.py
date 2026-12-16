@@ -195,11 +195,11 @@ class FakeRequest:
         self.calls: list[tuple[str, str, Any]] = []
         self._elements: dict[str, ScriptedElement] = {}
 
-    def set(self, name: str, value: Any) -> None:
+    def set(self, name: blpapi.Name, value: Any) -> None:
         assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
         self.calls.append(("set", str(name), value))
 
-    def append(self, name: str, value: Any) -> None:
+    def append(self, name: blpapi.Name, value: Any) -> None:
         assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
         self.calls.append(("append", str(name), value))
 
@@ -333,6 +333,8 @@ class ScriptedSession:
         self._try_error = try_error
         self._stop_error = stop_error
         self.sent_requests: list[Any] = []
+        self.subscribe_calls: list[Any] = []
+        self.unsubscribe_calls: list[Any] = []
         self.start_calls = 0
         self.start_async_calls = 0
         self.stop_calls = 0
@@ -384,6 +386,12 @@ class ScriptedSession:
             self.services[service_name] = ScriptedService()
         return self.services[service_name]
 
+    def subscribe(self, subscriptions: Any) -> None:
+        self.subscribe_calls.append(subscriptions)
+
+    def unsubscribe(self, subscriptions: Any) -> None:
+        self.unsubscribe_calls.append(subscriptions)
+
     def sendRequest(self, request: Any) -> None:
         if self._send_error is not None:
             raise self._send_error
@@ -397,6 +405,7 @@ class TickItem(dict[str, Any]):
     """Tick payload item: dict access plus ``getElementAsString`` (tick handler)."""
 
     def getElementAsString(self, elem_name: Any) -> str:
+        assert isinstance(elem_name, blpapi.Name), f"expected Name, got {type(elem_name).__name__}"
         return str(self[str(elem_name)])
 
 
@@ -948,6 +957,18 @@ def test_process_misc_events_data_loss_without_correlation_id_reports_none_topic
     assert isinstance(result, str)
     assert "DataLoss" in result
     assert "lost for topic None" in result
+
+
+def test_get_market_data_without_correlation_id_yields_none_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = ScriptedMessage(children=[el("PX_LAST", 10.5)], has_correlation_id=False)
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.SUBSCRIPTION_DATA, [message])])
+    api = _make_api(monkeypatch, session)
+    rows = list(api.get_market_data("ACB VN Equity", ["PX_LAST"], info="PX_LAST", maxEvents=1))
+    assert rows == [{"TICKER": None, "FIELD": "PX_LAST", "PX_LAST": 10.5}]
+    assert len(session.subscribe_calls) == 1
+    assert len(session.unsubscribe_calls) == 1
 
 
 def test_print_contact_support_message(capsys: pytest.CaptureFixture[str]) -> None:

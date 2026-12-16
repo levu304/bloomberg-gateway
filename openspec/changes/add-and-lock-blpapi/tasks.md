@@ -34,3 +34,10 @@
 - [x] 6.3 Pin the new branches in tests: let the test fake express `correlationId()` returning `None` and add the DataLoss-without-correlation-id scenario from the spec delta; make `FakeRequest.set`/`append` assert the recorded argument is a `Name` instance (not only normalize via `str(...)`) so bare-`str` regressions on test-driven paths fail the suite
 - [x] 6.4 Cap `requires-python` to `>=3.10,<3.12` in both members and re-run `uv lock`; verify `uv lock --check` passes, sync under Python 3.12 is rejected at resolution, and sync under 3.10/3.11 still resolves with no unrelated pin changes
 - [x] 6.5 Re-run the full local quality gate from a locked sync (lint, format check, strict mypy, pyscn, test suite); verify every check passes and update the PR body verification counts if they change
+
+## 7. Second review findings (commit 293c6f0 OCR delegate review)
+
+- [x] 7.1 Pin the market-data guard in tests: extend `ScriptedSession` with `subscribe`/`unsubscribe` no-ops if missing, drive one `SUBSCRIPTION_DATA` scripted event carrying a message with `has_correlation_id=False` and a non-null requested field element, and assert `get_market_data` yields a row with `TICKER` as `None` without raising; `Name(fld)` wrapping remains pinned by strict mypy (fakes normalize via `str(...)`)
+- [x] 7.2 Make `TickItem.getElementAsString` assert the argument is a `blpapi.Name` before lookup (`tests/test_core.py:399`), mirroring `FakeRequest`, so a bare-`str` regression in the tick loop fails the suite
+- [x] 7.3 Annotate `FakeRequest.set`/`append` name parameters as `blpapi.Name` (`tests/test_core.py:198,202`) to match the assertions added at `:199,203`
+- [x] 7.4 Re-run the full local quality gate from a locked sync; verify every check passes and update the PR body verification counts if the test count changes

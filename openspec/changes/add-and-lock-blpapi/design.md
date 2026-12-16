@@ -78,6 +78,8 @@ Amendment after the implementation spike (205 errors against the installed packa
 
 Post-implementation review amendment (PR #54, OCR delegate): strict mypy stayed green while bare `str` arguments remained on `Any`-typed receivers — the `blp1.py` historical loop (`getElementAsString("security")`, field-name loops), the `blp1.py` market-data loop (`msg.hasElement(fld)` / `getElement(fld)`), and the `async_handler.py` tick loop (`item.getElementAsString("type")`) — plus a second unguarded `CorrelationId` dereference at `blp1.py:538`. Completion is therefore verified by grep for bare-string element access and by fake assertions on argument type (tasks §6.1/6.3), not by mypy alone; the remaining call sites wrap arguments in `blpapi.Name(...)` (including `Name(field)`/`Name(fld)` variables) and guard the remaining `CorrelationId`.
 
+Second post-implementation review amendment (commit `293c6f0`, OCR delegate): the §6.2 guard deliberately yields `TICKER` as `None` rather than skipping the tick (tasks §6.2), so consumers see a row with unknown ticker instead of a silently dropped tick. That contract was unstated and `get_market_data` had no test; the spec scenario and tasks §7 pin it. Alternative rejected: skip the message — reintroduces the silent drop §6.2 removed.
+
 Verification gate: the full strict mypy run must pass against the installed package. Do not silently keep or restore the stubs: the modified requirement commits to types from the installed package.
 
 ### D4: Raise the floor to >=3.10 and cap below 3.12 everywhere the floor is stated

@@ -22,13 +22,19 @@ All first-party Python modules SHALL be importable and type-checkable with `blpa
 
 ### Requirement: blpapi element accessors use installed-package types
 
-First-party `blpapi` element accessors SHALL pass `blpapi.Name` values (never bare `str`) where the installed types declare `Name`, including loops over field names. Every `CorrelationId` SHALL be checked for `None` before `.value()` is called.
+First-party `blpapi` element accessors SHALL pass `blpapi.Name` values (never bare `str`) where the installed types declare `Name`, including loops over field names. Every `CorrelationId` SHALL be checked for `None` before `.value()` is called. Market-data ticks SHALL keep flowing when a subscription-data message carries no correlation id: the yielded row reports `TICKER` as `None` instead of raising.
 
 #### Scenario: DataLoss message without a correlation id
 
 - **GIVEN** a `DataLoss` message with no correlation id
 - **WHEN** the message is classified
 - **THEN** handling completes without raising and the returned string reports the lost topic as `None`
+
+#### Scenario: Market-data message without a correlation id
+
+- **GIVEN** a subscription-data message with no correlation id but a non-null requested field
+- **WHEN** `get_market_data` processes the message
+- **THEN** it yields the row with `TICKER` as `None`, without raising or silently dropping the tick
 
 ### Requirement: blpapi version is locked in the workspace lockfile
 

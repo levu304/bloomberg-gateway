@@ -33,7 +33,7 @@ Build and dependency topology after the change (container/deployment level, ligh
                        |
                        v
   +---------------------------------------------------------------+
-  |  Image: debian:11-slim + uv binary, system Python 3.9          |
+  |  Image: debian:12-slim + uv binary, system Python 3.11         |
   |    /app/Bloomberg_API/  (app.py, blp1.py, ... + .env.*)        |
   |    WORKDIR /app/Bloomberg_API                                  |
   |    CMD /app/.venv/bin/python3 app.py                           |
@@ -71,7 +71,7 @@ Diagram notes: the root is a virtual workspace, not a package; members are virtu
 
 - Turning the directories into installable packages (`__init__.py`, entry points, import rewrites).
 - Removing the observed-unused `asgiref`, or otherwise auditing the dependency set.
-- Upgrading Python, Flask, pandas, numpy, or fixing the Flask 2.2 / Werkzeug pin beyond what resolution requires.
+- Upgrading Flask, pandas, numpy, or fixing the Flask 2.2 / Werkzeug pin beyond what resolution requires. The base image moves from `debian:11-slim` (Python 3.9) to `debian:12-slim` (Python 3.11) because bullseye left LTS support; no application code changes with it.
 - Adding tests, CI, or a lint/typecheck toolchain. The only checks are lock and image verification.
 - Generating a `requirements.txt` export.
 
@@ -91,9 +91,9 @@ Alternative: convert `Bloomberg_API` into a proper package to gain entry points 
 
 ### D3: Version-agnostic workspace, `requires-python >= 3.9`
 
-Both members declare `requires-python = ">=3.9"`. No `.python-version` file is committed. The lock is universal, resolved across platforms and interpreters. The image keeps Debian 11's system Python 3.9, and `UV_PYTHON_DOWNLOADS=0` prevents uv from fetching another interpreter.
+Both members declare `requires-python = ">=3.9"`. No `.python-version` file is committed. The lock is universal, resolved across platforms and interpreters. The image runs Debian 12's system Python 3.11 (bullseye reached end of LTS support in August 2026), and `UV_PYTHON_DOWNLOADS=0` prevents uv from fetching another interpreter.
 
-Alternatives: pin 3.9 everywhere (rejected by request), move the runtime to a uv-managed 3.12 (requires retesting every pin and confirming `blpapi` cp312 wheels).
+Alternatives: pin 3.9 everywhere (rejected by request), move the runtime to a uv-managed 3.12+ (requires retesting every pin and confirming `blpapi` cp312 wheels).
 
 Accepted cost: developers on Python 3.13 may be unable to sync, because pinned `pandas==1.5.3` would need an sdist build. Documented as a risk with a one-line reversal (add `.python-version`, re-lock).
 
@@ -118,9 +118,9 @@ Rationale: `uv lock` would otherwise need Bloomberg index access on every machin
 
 Alternatives: declare it in `[project.dependencies]` with a `[[tool.uv.index]]` (full lock coverage, but every `uv sync` needs Bloomberg's repository reachable), or an optional extra (same network requirement, deferred).
 
-### D6: Single-stage Dockerfile driven by `uv sync --frozen`
+### D6: Single-stage Dockerfile driven by `uv sync --locked`
 
-Replace the pip steps with the uv binary copied from `ghcr.io/astral-sh/uv`, `UV_COMPILE_BYTECODE=1`, `UV_LINK_MODE=copy`, `UV_PYTHON_DOWNLOADS=0`. Layer order: copy `pyproject.toml`, member `pyproject.toml` files, and `uv.lock`; run `uv sync --frozen --no-dev --no-install-project`; then copy the sources. Keep `apt-get install python3 python3-venv` so the system interpreter exists.
+Replace the pip steps with the uv binary copied from `ghcr.io/astral-sh/uv`, `UV_COMPILE_BYTECODE=1`, `UV_LINK_MODE=copy`, `UV_PYTHON_DOWNLOADS=0`. Layer order: copy `pyproject.toml`, member `pyproject.toml` files, and `uv.lock`; run `uv sync --locked --no-dev --no-install-project` (`--locked` rather than `--frozen`: it verifies `uv.lock` is current and fails fast, which is the stated goal); then copy the sources. Keep `apt-get install python3 python3-venv` so the system interpreter exists.
 
 The existing Dockerfile declares a build stage but has no second `FROM`; it is single-stage in practice. Adding a real multi-stage split would only shrink an image that still has to carry source and the virtualenv. `--no-install-project` is retained for cache stability and is a no-op for virtual members.
 
@@ -128,9 +128,9 @@ Alternative: keep pip for `blpapi` and uv for the rest (two installers, unclear 
 
 ### D7: Compose build context moves to the repository root
 
-`docker-compose.yaml` changes to `build: { context: ".", dockerfile: "Bloomberg_API/Dockerfile" }`. Everything else in the service definition stays: container name, `TZ`, `ENV=production`, `5555:5000`, `extra_hosts`, network.
+`docker-compose.yaml` changes to `build: { context: ".", dockerfile: "Bloomberg_API/Dockerfile" }` plus a service-level `platform: "linux/amd64"` (the `version: "3.7"` schema rejected `build.platform`). The platform is pinned because `blpapi` publishes no Linux arm64 wheel, so a build on an Apple Silicon host otherwise fails at the `blpapi` step. Everything else in the service definition stays: container name, `TZ`, `ENV=production`, `5555:5000`, `extra_hosts`, network.
 
-Root `.dockerignore` gains entries so the wider context stays small and secret-free: `openspec/`, `.agents/`, `.serena/`, `.opencode/`, `Handle_BB_API/` where not needed, `*.lock` dumps, `.DS_Store`. Existing `.env*` exclusions already apply to the new context.
+Root `.dockerignore` gains `openspec/`, `.agents/`, `.serena/`, `.opencode/` so the wider context stays small. Existing entries already cover `.env*`, `.venv/`, caches, and `.DS_Store`. Do not add a blanket `*.lock` rule: it would exclude `uv.lock` and break `uv sync --locked`.
 
 Alternative: keep context `Bloomberg_API/` and copy a second lock into the directory. Rejected: two locks, guaranteed drift.
 
@@ -146,9 +146,10 @@ Alternative: `uv run --no-sync python app.py` as the command (works, but puts uv
 
 ## Risks / Trade-offs
 
-- **Pinned legacy deps + universal lock**: `pandas==1.5.3` and `numpy==1.26.4` have no wheels for Python 3.13+, so a developer using 3.13 gets an sdist build or a failure. Mitigation: document supported interpreters 3.9-3.12 in the change tasks; if it blocks, add `.python-version` and re-lock, which reverses only D3.
+- **Pinned legacy deps + universal lock**: `pandas==1.5.3` and `aiohttp==3.8.4` have no wheels for Python 3.12+, so a developer using 3.12 or newer gets an sdist build failure. Mitigation: supported interpreters 3.9-3.11 are documented in `README.md`; if it blocks, add `.python-version` and re-lock, which reverses only D3.
+- **Python moved 3.9 to 3.11 with the base image**: the pins were chosen for Debian 11's 3.9 and now install on Debian 12's 3.11. Mitigation: the image builds, and `flask`, `pandas`, `numpy`, `waitress`, `pytz`, `aiohttp`, and `blpapi` all import in the built image (3.11.2); run migration step 4 (one read-only route returns 200) before release.
 - **`blpapi` outside the lock**: it is the one dependency `uv sync` cannot verify. Mitigation: single `BLPAPI_VERSION` ARG at the top of the Dockerfile; image builds fail loudly when the version is unpublished.
-- **Stale-lock builds**: `--frozen` fails instead of re-resolving. Mitigation: intentional; the error message names `uv.lock`, and `uv lock` is the fix.
+- **Stale-lock builds**: `--locked` fails instead of re-resolving. Mitigation: intentional; the error message names `uv.lock`, and `uv lock` is the fix.
 - **Wider build context**: root context now includes docs and tooling directories. Mitigation: `.dockerignore` additions in D7; verify with `docker build --progress=plain` that no unexpected paths are copied.
 - **`uv sync` needs a writable venv path in the image**: creating `.venv` as root inside `/app` is fine for this image; if a non-root user is added later, the venv must be created before dropping privileges.
 - **Unused `asgiref`**: carried over untouched to keep the change surgical. It may be removed in a later change with its own verification.
@@ -157,7 +158,7 @@ Alternative: `uv run --no-sync python app.py` as the command (works, but puts uv
 ## Migration Plan
 
 1. Land the workspace files, member `pyproject.toml` files, and `uv.lock`; delete `requirements.txt`.
-2. Verify locally: `uv sync --frozen` succeeds, then `uv run --directory Bloomberg_API python -c "import flask, pandas, numpy, waitress"`.
+2. Verify locally: `uv sync --locked` succeeds, then `uv run --directory Bloomberg_API python -c "import flask, pandas, numpy, waitress"`.
 3. Rewrite the Dockerfile and compose build context; rebuild with `docker compose build`.
 4. Smoke: `docker compose up -d`, then request one read-only route and confirm HTTP 200 and JSON shape.
 5. Rollback: revert the commit; the previous Dockerfile and `requirements.txt` come back from git, and the image rebuilds without uv.

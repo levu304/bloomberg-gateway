@@ -38,7 +38,7 @@
 ## 7. CI workflow
 
 - [x] 7.1 Add `.github/workflows/quality-gates.yml` triggered on `pull_request` and `push` to `main`, matrix `["3.9", "3.11"]`, `fail-fast: false`, steps: checkout, `astral-sh/setup-uv`, `uv sync --locked`, `ruff check`, `ruff format --check`, `mypy`, `pytest --cov`; verify YAML parses (`python -c "import yaml; yaml.safe_load(open(...))"` or `gh workflow view`) and step names match the local commands.
-- [ ] 7.2 Verify on a throwaway branch and PR: both matrix jobs pass; a commit adding an undefined name fails `mypy` and one adding an unformatted file fails `format --check` (revert the probes afterwards).
+- [x] 7.2 Verify on a throwaway branch and PR: both matrix jobs pass; a commit adding an undefined name fails `mypy` and one adding an unformatted file fails `format --check` (revert the probes afterwards).
 - [x] 7.3 Confirm the workflow uses no secrets and read-only permissions; verify `permissions: contents: read` is present and `env` contains no credentials.
 
 ## 8. Integration

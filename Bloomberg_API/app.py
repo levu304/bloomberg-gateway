@@ -1,9 +1,18 @@
 import os
-from typing import Any
+from typing import Any, Union
 
 from blp1 import ApiBB
 from dotenv import dotenv_values
 from flask import Flask, Response, jsonify, request
+from overrides import (
+    parse_int_param,
+    validate_event_types,
+    validate_fields,
+    validate_intraday_keys,
+    validate_intraday_window,
+    validate_refdata_keys,
+    validate_tickers,
+)
 
 # from stock_info import StockInfoReportGenerator
 from stock_info_1 import StockInfoReportGenerator
@@ -47,7 +56,7 @@ def get_index_member(index_name: str) -> Response:
 
 
 @app.route("/getField", methods=["GET"])
-def get_field_data() -> Response:
+def get_field_data() -> Union[Response, tuple[Response, int]]:
     api = ApiBB()
 
     tickers = request.args.getlist("tickers")
@@ -58,9 +67,12 @@ def get_field_data() -> Response:
         key: value for key, value in request.args.items() if key not in ["tickers", "fields"]
     }
     try:
+        validate_tickers(tickers)
+        validate_fields(fields)
+        validate_refdata_keys(optional_params.keys())
         data = api.get_field_data(tickers=tickers, flds=fields, **optional_params)
     except ValueError as e:
-        return jsonify(str(e))
+        return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
     else:
@@ -68,7 +80,7 @@ def get_field_data() -> Response:
 
 
 @app.route("/getBulk", methods=["GET"])
-def get_bulk_data() -> Response:
+def get_bulk_data() -> Union[Response, tuple[Response, int]]:
     api = ApiBB()
 
     tickers = request.args.getlist("tickers")
@@ -81,9 +93,12 @@ def get_bulk_data() -> Response:
 
     # Call the API with all parameters
     try:
+        validate_tickers(tickers)
+        validate_fields(fields)
+        validate_refdata_keys(optional_params.keys())
         data = api.get_bulk_data(tickers=tickers, flds=fields, **optional_params)
     except ValueError as e:
-        return jsonify(str(e))
+        return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
     else:
@@ -130,7 +145,7 @@ def get_historical_data() -> Response:
 
 
 @app.route("/getBar", methods=["GET"])
-async def get_bar_data() -> Response:
+async def get_bar_data() -> Union[Response, tuple[Response, int]]:
     api = ApiBB()
 
     # Mandatory parameters
@@ -142,17 +157,19 @@ async def get_bar_data() -> Response:
         key: request.args.get(key) for key in request.args if key not in ["tickers", "eventTypes"]
     }
 
-    # Convert specific parameters to appropriate types
-    if "interval" in optional_params:
-        optional_params["interval"] = int(optional_params["interval"])
-    if "duration" in optional_params:
-        optional_params["duration"] = int(optional_params["duration"])
-
     # Await the async method
     try:
+        validate_tickers(tickers)
+        validate_event_types(eventTypes)
+        validate_intraday_keys(optional_params.keys())
+        validate_intraday_window(optional_params)
+        if "interval" in optional_params:
+            optional_params["interval"] = parse_int_param(optional_params["interval"], "interval")
+        if "duration" in optional_params:
+            optional_params["duration"] = parse_int_param(optional_params["duration"], "duration")
         data = await api.get_bar_data(tickers=tickers, eventTypes=eventTypes, **optional_params)
     except ValueError as e:
-        return jsonify(str(e))
+        return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
     else:
@@ -160,7 +177,7 @@ async def get_bar_data() -> Response:
 
 
 @app.route("/getTick", methods=["GET"])
-async def get_tick_data_route() -> Response:
+async def get_tick_data_route() -> Union[Response, tuple[Response, int]]:
     api = ApiBB()
 
     # Mandatory parameters
@@ -172,15 +189,19 @@ async def get_tick_data_route() -> Response:
         key: request.args.get(key) for key in request.args if key not in ["tickers", "eventTypes"]
     }
 
-    # Convert specific parameters to appropriate types
-    if "duration" in optional_params:
-        optional_params["duration"] = int(optional_params["duration"])
-
     # Await the async method
     try:
+        validate_tickers(tickers)
+        validate_event_types(eventTypes)
+        validate_intraday_keys(optional_params.keys())
+        validate_intraday_window(optional_params)
+        if "interval" in optional_params:
+            optional_params["interval"] = parse_int_param(optional_params["interval"], "interval")
+        if "duration" in optional_params:
+            optional_params["duration"] = parse_int_param(optional_params["duration"], "duration")
         data = await api.get_tick_data(tickers=tickers, eventTypes=eventTypes, **optional_params)
     except ValueError as e:
-        return jsonify(str(e))
+        return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
     else:

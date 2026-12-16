@@ -603,14 +603,6 @@ class ApiBB(BloombergApi):
             list
         """
         self.start()
-        if not tickers:
-            indices = ["VNINDEX", "VHINDEX", "VHUINDEX"]
-            tickers = super().get_bulk_data(
-                [index + " INDEX" for index in indices], ["INDX_MEMBERS"]
-            )
-            tickers = [
-                x["Member Ticker and Exchange Code"] + " Equity" for x in cast(list[Any], tickers)
-            ]
         data = super().get_field_data(tickers, flds, **kwargs)
         return data
 

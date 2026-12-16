@@ -16,7 +16,7 @@ config = {**dotenv_values(".env.development"), **os.environ}
 
 blpHost = "localhost"
 
-if config["ENV"] == "production":
+if utils.resolve_env(config) == "production":
     blpHost = "host.docker.internal"
 
 logger = logging.getLogger(__name__)

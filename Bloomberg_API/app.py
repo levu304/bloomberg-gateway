@@ -16,14 +16,12 @@ from overrides import (
 
 # from stock_info import StockInfoReportGenerator
 from stock_info_1 import StockInfoReportGenerator
+from utils import resolve_env
 from waitress import serve
 
 config = {**dotenv_values(".env.development"), **os.environ}
 
-env = "development"
-
-if config["ENV"] == "production":
-    env = config["ENV"]
+env = resolve_env(config)
 
 app = Flask(__name__)
 

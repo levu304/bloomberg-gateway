@@ -99,6 +99,138 @@ def test_route_returns_canned_data(client: FlaskClient, path: str, method: str) 
     assert response.get_json() == {"method": method}
 
 
+class CountingApiBB(FakeApiBB):
+    """FakeApiBB recording calls to the four validated data methods."""
+
+    calls: list[str] = []
+
+    def get_field_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        type(self).calls.append("get_field_data")
+        return {"method": "get_field_data"}
+
+    def get_bulk_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        type(self).calls.append("get_bulk_data")
+        return {"method": "get_bulk_data"}
+
+    async def get_bar_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        type(self).calls.append("get_bar_data")
+        return {"method": "get_bar_data"}
+
+    async def get_tick_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        type(self).calls.append("get_tick_data")
+        return {"method": "get_tick_data"}
+
+
+def _counting_client(monkeypatch: pytest.MonkeyPatch) -> FlaskClient:
+    CountingApiBB.calls = []
+    monkeypatch.setattr(app_module, "ApiBB", CountingApiBB)
+    return app_module.app.test_client()
+
+
+def _repeated(name: str, count: int) -> str:
+    return "&".join(f"{name}=T{i}" for i in range(count))
+
+
+def test_get_field_oversized_tickers_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?{_repeated('tickers', 101)}&fields=PX_LAST")
+    assert response.status_code == 400
+    assert "tickers" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_empty_tickers_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getField?fields=PX_LAST")
+    assert response.status_code == 400
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_oversized_fields_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?tickers=ACB&{_repeated('fields', 101)}")
+    assert response.status_code == 400
+    assert "fields" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_tick_oversized_event_types_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getTick?tickers=ACB&{_repeated('eventTypes', 11)}")
+    assert response.status_code == 400
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_unknown_override_key_rejected_known_keys_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    rejected = counted.get("/getField?tickers=ACB&fields=PX_LAST&NotARealField=1")
+    assert rejected.status_code == 400
+    assert "NotARealField" in str(rejected.get_json())
+    assert CountingApiBB.calls == []
+
+    accepted = counted.get("/getField?tickers=ACB&fields=PX_LAST&DVD_Start_Dt=20180101&Per=W")
+    assert accepted.status_code == 200
+    assert CountingApiBB.calls == ["get_field_data"]
+
+
+def test_get_bar_unknown_parameter_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getBar?tickers=ACB&eventTypes=TRADE&foo=bar")
+    assert response.status_code == 400
+    assert "foo" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_tick_duration_over_cap_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getTick?tickers=ACB&eventTypes=TRADE&duration=2592001")
+    assert response.status_code == 400
+    assert CountingApiBB.calls == []
+
+
+def test_get_bar_malformed_interval_rejected_with_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getBar?tickers=ACB&eventTypes=TRADE&interval=abc")
+    assert response.status_code == 400
+    assert "interval" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_bar_range_over_30_days_rejected_within_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    rejected = counted.get(
+        "/getBar?tickers=ACB&eventTypes=TRADE"
+        "&start_datetime=2024-01-01T00:00:00&end_datetime=2024-03-01T00:00:00"
+    )
+    assert rejected.status_code == 400
+    assert CountingApiBB.calls == []
+
+    accepted = counted.get(
+        "/getBar?tickers=ACB&eventTypes=TRADE"
+        "&start_datetime=2024-01-01T00:00:00&end_datetime=2024-01-31T00:00:00"
+    )
+    assert accepted.status_code == 200
+    assert CountingApiBB.calls == ["get_bar_data"]
+
+
 def test_route_value_error_is_returned_as_json_string(
     client: FlaskClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

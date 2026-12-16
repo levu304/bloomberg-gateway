@@ -137,3 +137,73 @@ def test_handle_bar_data(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_pandas_round_trip_sanity() -> None:
     frame = pd.DataFrame([{"a": 1}])
     assert frame["a"].iloc[0] == 1
+
+
+# --- request-input-validation helpers (bound-ticker-field-inputs) ---
+
+
+def test_validate_tickers_at_cap_ok_over_cap_and_empty_rejected() -> None:
+    overrides.validate_tickers(["T"] * overrides.MAX_TICKERS)
+    with pytest.raises(ValueError, match="tickers"):
+        overrides.validate_tickers(["T"] * (overrides.MAX_TICKERS + 1))
+    with pytest.raises(ValueError, match="tickers"):
+        overrides.validate_tickers([])
+
+
+def test_validate_fields_at_cap_ok_over_cap_and_empty_rejected() -> None:
+    overrides.validate_fields(["F"] * overrides.MAX_FIELDS)
+    with pytest.raises(ValueError, match="fields"):
+        overrides.validate_fields(["F"] * (overrides.MAX_FIELDS + 1))
+    with pytest.raises(ValueError, match="fields"):
+        overrides.validate_fields([])
+
+
+def test_validate_event_types_at_cap_ok_over_cap_rejected() -> None:
+    overrides.validate_event_types(["TRADE"] * overrides.MAX_EVENT_TYPES)
+    overrides.validate_event_types([])
+    with pytest.raises(ValueError, match="eventTypes"):
+        overrides.validate_event_types(["TRADE"] * (overrides.MAX_EVENT_TYPES + 1))
+
+
+def test_validate_refdata_keys_known_accepted_unknown_rejected() -> None:
+    overrides.validate_refdata_keys(["DVD_Start_Dt", "Per", "periodicitySelection", "cache"])
+    with pytest.raises(ValueError, match="NotARealField"):
+        overrides.validate_refdata_keys(["NotARealField"])
+
+
+def test_validate_intraday_keys_known_accepted_unknown_rejected() -> None:
+    overrides.validate_intraday_keys(["start_datetime", "end_datetime", "interval", "Per"])
+    with pytest.raises(ValueError, match="foo"):
+        overrides.validate_intraday_keys(["foo"])
+
+
+def test_parse_int_param_converts_and_rejects_malformed() -> None:
+    assert overrides.parse_int_param("5", "interval") == 5
+    assert overrides.parse_int_param(5, "interval") == 5
+    with pytest.raises(ValueError, match="interval"):
+        overrides.parse_int_param("abc", "interval")
+
+
+def test_validate_intraday_window_duration_cap_and_malformed() -> None:
+    overrides.validate_intraday_window({"duration": "3600", "interval": "5"})
+    overrides.validate_intraday_window({"duration": str(overrides.MAX_DURATION_SECONDS)})
+    with pytest.raises(ValueError, match="duration"):
+        overrides.validate_intraday_window({"duration": str(overrides.MAX_DURATION_SECONDS + 1)})
+    with pytest.raises(ValueError, match="interval"):
+        overrides.validate_intraday_window({"interval": "abc"})
+    with pytest.raises(ValueError, match="duration"):
+        overrides.validate_intraday_window({"duration": "abc"})
+
+
+def test_validate_intraday_window_range_bound() -> None:
+    overrides.validate_intraday_window(
+        {"start_datetime": "2024-01-01T00:00:00", "end_datetime": "2024-01-31T00:00:00"}
+    )
+    with pytest.raises(ValueError, match="start_datetime"):
+        overrides.validate_intraday_window(
+            {"start_datetime": "2024-01-01T00:00:00", "end_datetime": "2024-03-01T00:00:00"}
+        )
+    # Unparseable bounds: range check skipped, downstream handling unchanged.
+    overrides.validate_intraday_window(
+        {"start_datetime": "soon", "end_datetime": "2024-03-01T00:00:00"}
+    )

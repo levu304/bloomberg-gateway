@@ -1,4 +1,5 @@
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 PRSV_COLS: list[str] = [
@@ -96,6 +97,94 @@ ELEM_VALS: dict[str, dict[Any, Any]] = dict(
         Yield="PRICING_OPTION_YIELD",
     ),
 )
+
+
+# --- request-input validation (bound-ticker-field-inputs) ---
+
+MAX_TICKERS = 100
+MAX_FIELDS = 100
+MAX_EVENT_TYPES = 10
+MAX_DURATION_SECONDS = 2592000
+MAX_RANGE_DAYS = 30
+
+_ELEMENT_KEYS: frozenset[str] = frozenset(ELEM_KEYS) | frozenset(ELEM_KEYS.values())
+REFDATA_ALLOWED_KEYS: frozenset[str] = _ELEMENT_KEYS | frozenset(PRSV_COLS) | {"DVD_Start_Dt"}
+INTRADAY_ALLOWED_KEYS: frozenset[str] = _ELEMENT_KEYS | {
+    "start_datetime",
+    "end_datetime",
+    "interval",
+    "duration",
+    "tz",
+    "adjust",
+}
+
+
+def _validate_list(values: Sequence[str], name: str, cap: int, *, required: bool) -> None:
+    if required and not values:
+        raise ValueError(f"{name}: at least 1 required")
+    if len(values) > cap:
+        raise ValueError(f"{name}: at most {cap} allowed, got {len(values)}")
+
+
+def validate_tickers(tickers: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_TICKERS tickers are supplied."""
+    _validate_list(tickers, "tickers", MAX_TICKERS, required=True)
+
+
+def validate_fields(fields: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_FIELDS fields are supplied."""
+    _validate_list(fields, "fields", MAX_FIELDS, required=True)
+
+
+def validate_event_types(event_types: Sequence[str]) -> None:
+    """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied."""
+    _validate_list(event_types, "eventTypes", MAX_EVENT_TYPES, required=False)
+
+
+def _validate_keys(keys: Iterable[str], allowed: frozenset[str]) -> None:
+    for key in keys:
+        if key not in allowed:
+            raise ValueError(f"unknown parameter: {key}")
+
+
+def validate_refdata_keys(keys: Iterable[str]) -> None:
+    """Raise ValueError naming the first key outside the RefData allowlist."""
+    _validate_keys(keys, REFDATA_ALLOWED_KEYS)
+
+
+def validate_intraday_keys(keys: Iterable[str]) -> None:
+    """Raise ValueError naming the first key outside the intraday allowlist."""
+    _validate_keys(keys, INTRADAY_ALLOWED_KEYS)
+
+
+def parse_int_param(value: Any, name: str) -> int:
+    """Convert a query value to int, raising ValueError naming the parameter."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}: must be an integer, got {value!r}") from None
+
+
+def validate_intraday_window(params: Mapping[str, Any]) -> None:
+    """Validate interval/duration integers and the 30-day datetime range.
+
+    The range check is skipped when either datetime is unparseable.
+    """
+    if "interval" in params:
+        parse_int_param(params["interval"], "interval")
+    if "duration" in params:
+        duration = parse_int_param(params["duration"], "duration")
+        if duration > MAX_DURATION_SECONDS:
+            raise ValueError(f"duration: at most {MAX_DURATION_SECONDS} allowed, got {duration}")
+    if "start_datetime" in params and "end_datetime" in params:
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        try:
+            start = datetime.strptime(str(params["start_datetime"]), fmt)
+            end = datetime.strptime(str(params["end_datetime"]), fmt)
+        except ValueError:
+            return
+        if end - start > timedelta(days=MAX_RANGE_DAYS):
+            raise ValueError(f"start_datetime/end_datetime range exceeds {MAX_RANGE_DAYS} days")
 
 
 def proc_ovrds(**kwargs: Any) -> Iterator[tuple[str, Any]]:

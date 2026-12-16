@@ -608,7 +608,9 @@ class ApiBB(BloombergApi):
             tickers = super().get_bulk_data(
                 [index + " INDEX" for index in indices], ["INDX_MEMBERS"]
             )
-            tickers = list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
+            tickers = [
+                x["Member Ticker and Exchange Code"] + " Equity" for x in cast(list[Any], tickers)
+            ]
         data = super().get_field_data(tickers, flds, **kwargs)
         return data
 

@@ -81,9 +81,18 @@ class BloombergApi(object):
             self.session.sendRequest(request)
 
             done = False
+            timeout_counts = 0
             while not done:
-                event = self.session.nextEvent()
+                event = self.session.nextEvent(timeout=500)
                 eventType = event.eventType()
+
+                if eventType == blpapi.Event.TIMEOUT:
+                    timeout_counts += 1
+                    if timeout_counts > 20:
+                        raise ConnectionError(
+                            "Field search timed out waiting for Bloomberg response"
+                        )
+                    continue
 
                 if eventType == blpapi.Event.REQUEST_STATUS:
                     for msg in event:

@@ -66,7 +66,7 @@ class IntradayBarEventHandler(object):
 
     # MANIPULATORS
 
-    def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> bool:
+    def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> None:
         event_type = event.eventType()
 
         if event_type == blpapi.Event.SESSION_STATUS:
@@ -93,9 +93,9 @@ class IntradayBarEventHandler(object):
                     # Construct and issue a Request
                     service = session.getService("//blp/refdata")
                     request = service.createRequest("IntradayBarRequest")
-                    request.set("security", self.ticker)
-                    request.set("eventType", self.eventType)
-                    request.set("interval", self.interval)
+                    request.set(blpapi.Name("security"), self.ticker)
+                    request.set(blpapi.Name("eventType"), self.eventType)
+                    request.set(blpapi.Name("interval"), self.interval)
 
                     adjust = self.kwargs.pop("adjust", "all")
                     if isinstance(adjust, str) and adjust:
@@ -109,10 +109,10 @@ class IntradayBarEventHandler(object):
                             self.kwargs["CapChg"] = "split" in adjust
 
                     for elem_name, elem_val in proc_elms(**self.kwargs):
-                        request.set(elem_name, elem_val)
+                        request.set(blpapi.Name(elem_name), elem_val)
 
-                    request.set("startDateTime", self.start_date_time)
-                    request.set("endDateTime", self.end_date_time)
+                    request.set(blpapi.Name("startDateTime"), self.start_date_time)
+                    request.set(blpapi.Name("endDateTime"), self.end_date_time)
 
                     session.sendRequest(request)
 
@@ -153,8 +153,6 @@ class IntradayBarEventHandler(object):
 
         else:
             print("Unexpected Event Type", event_type)
-
-        return False
 
     def get_price(self) -> list[dict[str, Any]]:
         return self.ticker_price
@@ -208,7 +206,7 @@ class IntradayTickEventHandler(object):
                 cast(str, start), "%Y-%m-%dT%H:%M:%S"
             ).astimezone(timezone(self.tz))
 
-    def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> bool:
+    def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> None:
         event_type = event.eventType()
 
         if event_type == blpapi.Event.SESSION_STATUS:
@@ -237,14 +235,14 @@ class IntradayTickEventHandler(object):
                     # Construct and issue a Request
                     service = session.getService("//blp/refdata")
                     request = service.createRequest("IntradayTickRequest")
-                    request.set("security", self.ticker)
+                    request.set(blpapi.Name("security"), self.ticker)
                     for typ in self.eventType:
-                        request.append("eventTypes", typ)
+                        request.append(blpapi.Name("eventTypes"), typ)
 
                     # print(self.start_date_time)
                     # print(self.end_date_time)
-                    request.set("startDateTime", self.start_date_time)
-                    request.set("endDateTime", self.end_date_time)
+                    request.set(blpapi.Name("startDateTime"), self.start_date_time)
+                    request.set(blpapi.Name("endDateTime"), self.end_date_time)
 
                     session.sendRequest(request)
 
@@ -285,8 +283,6 @@ class IntradayTickEventHandler(object):
 
         else:
             print("Unexpected Event Type", event_type)
-
-        return False
 
     def get_price(self) -> list[dict[str, Any]]:
         return self.ticker_price

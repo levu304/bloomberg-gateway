@@ -19,10 +19,5 @@ RUN uv sync --locked --no-dev --no-install-project
 
 COPY Bloomberg_API ./Bloomberg_API
 
-ARG BLPAPI_VERSION=3.26.11.1
-RUN uv pip install --python /app/.venv/bin/python \
-    --index-url https://blpapi.bloomberg.com/repository/releases/python/simple \
-    "blpapi==${BLPAPI_VERSION}"
-
 WORKDIR /app/Bloomberg_API
 CMD ["/app/.venv/bin/python3", "app.py"]

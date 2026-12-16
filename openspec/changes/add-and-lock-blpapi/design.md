@@ -72,9 +72,11 @@ Alternative rejected: an environment marker on the `blpapi` dependency (e.g. `py
 
 ### D3: Delete vendored stubs; mypy uses the installed typed package
 
-The wheel ships `py.typed` with inline annotations (partial: e.g. 22 of 35 defs in `session.py` annotated), so mypy resolves `blpapi` from site-packages after sync. Delete `Bloomberg_API/blpapi/*.pyi`, remove `mypy_path = "Bloomberg_API"`, and remove the pyscn `exclude_patterns` entry for `Bloomberg_API/blpapi/**` together with its baseline comment (its exit criterion — stubs replaced by the installed package — is met).
+The wheel ships `py.typed` with inline annotations (partial: e.g. 22 of 35 defs in `session.py` annotated), so mypy resolves `blpapi` from site-packages after sync. Delete `Bloomberg_API/blpapi/*.pyi` and remove the pyscn `exclude_patterns` entry for `Bloomberg_API/blpapi/**` together with its baseline comment (its exit criterion — stubs replaced by the installed package — is met).
 
-Verification gate: the full strict mypy run must pass against the installed package. If it cannot pass (e.g. `Any` propagation from unannotated `blpapi` defs trips strict checks in first-party code), stop and amend the spec through the update workflow before proceeding. Do not silently keep the stubs: the modified requirement commits to types from the installed package, and the fallback (stubs kept) would also need its runtime-shadowing behavior re-verified (a `.pyi`-only directory is a namespace portion; the installed regular package wins import precedence, so keeping stubs is runtime-safe but spec-noncompliant).
+Amendment after the implementation spike (205 errors against the installed package): `mypy_path = "Bloomberg_API"` is retained, but only for sibling bare imports (`import utils`, `from process import ...`), which it also served; with the stubs deleted it no longer supplies any `blpapi` types. The installed package's `__init__` re-exports (`Session`, `Event`, `Message`, ...) are not explicit under strict mypy's implicit-reexport rule, so a per-module override sets `no_implicit_reexport = false` for `blpapi` only. Remaining errors are real-type mismatches at call sites: `str` arguments where the API requires `Name`, handler return `bool` where `None` is required, and one `CorrelationId | None` dereference. Those call sites are fixed to the real types (see proposal Impact); test fakes normalize `Name` arguments with `str(...)`.
+
+Verification gate: the full strict mypy run must pass against the installed package. Do not silently keep or restore the stubs: the modified requirement commits to types from the installed package.
 
 ### D4: Raise the floor to >=3.10 everywhere the floor is stated
 

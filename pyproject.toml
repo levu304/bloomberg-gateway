@@ -16,8 +16,7 @@ dev = [
 # Spike measurement before enforcement (pyscn analyze --json over
 # Bloomberg_API, Handle_BB_API, tests): dead code 0 findings, clones 47
 # informational pairs, max cyclomatic complexity 27, classes: max CBO 7,
-# max LCOM4 2, one dependency cycle (inside vendored blpapi stubs, see
-# exclude_patterns below). Runtime ~0.2s warm. Baseline entries below
+# max LCOM4 2. Runtime ~0.2s warm. Baseline entries below
 # follow the coverage ratchet: each carries a reason and an exit criterion.
 # Note: in 1.33.4 `pyscn check` cannot select cbo/lcom/hotspots and
 # reports clones as warning-only (those run under `pyscn analyze`); the
@@ -54,22 +53,16 @@ medium_threshold = 5
 
 [tool.pyscn.analysis]
 recursive = true
-# Baseline exclusions (reason + exit criterion each):
-# - Bloomberg_API/blpapi/*.pyi: vendored blpapi type stubs. Their internal
-#   cycle (blpapi -> message/name -> blpapi) is the only pre-existing
-#   dependency cycle. Exit: remove this pattern when the vendored stubs
-#   are deleted or replaced by an installed blpapi typing package.
 # stock_info.py (issue #22), script.py (issue #27) and test.py are NOT
 # excluded: the spike found no pyscn findings in them (0 dead code,
 # max complexity 2/6/0); those issues are tracked outside pyscn findings.
 exclude_patterns = [
-    "Bloomberg_API/blpapi/**",
     "**/__pycache__/**",
 ]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
@@ -110,7 +103,9 @@ show_missing = true
 
 [tool.mypy]
 strict = true
-python_version = "3.9"
+python_version = "3.10"
+# Retained for sibling bare imports only.
+# Vendored blpapi stubs are deleted; blpapi types come from the installed package.
 mypy_path = "Bloomberg_API"
 explicit_package_bases = true
 
@@ -125,3 +120,9 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = "waitress"
 ignore_missing_imports = true
+
+# Installed blpapi __init__ re-exports its symbols without __all__; allow that
+# under strict mypy for this package only.
+[[tool.mypy.overrides]]
+module = "blpapi"
+no_implicit_reexport = false

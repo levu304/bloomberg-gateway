@@ -74,6 +74,7 @@ class ScriptedElement:
         return self.getElement(str(elem_name)).getValueAsString()
 
     def hasElement(self, elem_name: str) -> bool:
+        elem_name = str(elem_name)
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> "ScriptedElement":
@@ -83,6 +84,7 @@ class ScriptedElement:
         missing-element production paths need explicit pins (see
         ``test_process_ref_missing_security_element_…``).
         """
+        elem_name = str(elem_name)
         for child in self._children:
             if child._name == elem_name:
                 return child
@@ -109,6 +111,7 @@ class ScriptedElement:
         return child
 
     def setElement(self, elem_name: str, value: Any) -> None:
+        elem_name = str(elem_name)
         self.set_calls.append((elem_name, value))
         self._children.append(ScriptedElement(elem_name, value))
 
@@ -193,12 +196,13 @@ class FakeRequest:
         self._elements: dict[str, ScriptedElement] = {}
 
     def set(self, name: str, value: Any) -> None:
-        self.calls.append(("set", name, value))
+        self.calls.append(("set", str(name), value))
 
     def append(self, name: str, value: Any) -> None:
-        self.calls.append(("append", name, value))
+        self.calls.append(("append", str(name), value))
 
     def getElement(self, name: str) -> ScriptedElement:
+        name = str(name)
         if name not in self._elements:
             self._elements[name] = ScriptedElement(name)
         return self._elements[name]
@@ -249,6 +253,7 @@ class ScriptedMessage:
         return self._payload[key]
 
     def hasElement(self, elem_name: str) -> bool:
+        elem_name = str(elem_name)
         return any(child._name == elem_name for child in self._children)
 
     def getElement(self, elem_name: str) -> ScriptedElement:
@@ -256,6 +261,7 @@ class ScriptedMessage:
 
         Same deliberate fabrication as ``ScriptedElement.getElement``.
         """
+        elem_name = str(elem_name)
         for child in self._children:
             if child._name == elem_name:
                 return child

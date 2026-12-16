@@ -1,5 +1,7 @@
 # Tasks
 
+Sections 1–3 were completed against the pre-review plan (PR #52). Sections 4–6 were added after PR #52 code review and are unchecked; task 1.1's queued-RESPONSE assertion is superseded by task 4.2.
+
 ## 1. Failing tests for the bounded field-search loop
 
 - [x] 1.1 Add a timeout test in `tests/test_core.py` using `_make_api` and `ScriptedSession(open_service_result=True)` queued with more `TIMEOUT` events than the bound (e.g. 25) followed by a `RESPONSE`: assert `api.field_search(...)` raises `ConnectionError` and the late `RESPONSE` remains unconsumed in `session.queue`. Verify the test fails against current code (current loop consumes the late `RESPONSE` and returns rows instead of raising).
@@ -18,4 +20,26 @@
 
 ## Workflow follow-up
 
-- Sync the `field-search-timeout` delta spec to main specs and archive the change after implementation review, per project config archive guidance.
+## 4. Review-finding tests (PR #52 review)
+
+- [x] 4.1 Extend `ScriptedSession` in `tests/test_core.py` to record every `nextEvent(timeout=...)` argument. Assert in the `field_search` timeout tests that every recorded call used `timeout=500`, so removing the argument from `nextEvent(timeout=500)` fails tests (the fake previously ignored the argument).
+- [x] 4.2 Update `test_field_search_only_timeouts_raise_connection_error_issue8`: after the raise, assert the session was stopped (`stop_calls >= 1`) and the abandoned request's queued events were discarded by the fake's stop semantics (extend `ScriptedSession.stop()` to clear `queue`, modelling real session discard). Removing the old "late RESPONSE stays queued" assertion.
+- [x] 4.3 Add boundary and cumulative-semantics tests: (a) exactly 20 `TIMEOUT` events then `RESPONSE` returns rows without raising; (b) `PARTIAL_RESPONSE` events interleaved with `TIMEOUT` events exceeding the bound cumulatively raises `ConnectionError`.
+- [x] 4.4 Add non-progress stream tests: only `SESSION_STATUS` events, and only non-failure `REQUEST_STATUS` events, each exceeding the consecutive bound raise `ConnectionError` (with session stopped); a progress event (`PARTIAL_RESPONSE`) between status events resets the consecutive count.
+- [x] 4.5 Add post-timeout reuse test: after a timeout raise and session stop, a later search on the same instance (via `ApiBB.field_search` start path) returns only its own rows and no row from the abandoned request's late `RESPONSE`.
+- [x] 4.6 Add route test in `tests/test_routes.py`: fake `ApiBB.field_search` raising `ConnectionError` on `GET /getFieldSearch` returns HTTP 200 with the message as a JSON string (mirroring the existing `ValueError` route test).
+
+## 5. Implementation adjustments (`Bloomberg_API/blp1.py` `field_search` only)
+
+- [x] 5.1 Add a consecutive non-progress counter: events that are neither `TIMEOUT`, `PARTIAL_RESPONSE`, nor terminal increment it; `PARTIAL_RESPONSE` resets it to 0; exceeding 20 raises the same `ConnectionError` as TIMEOUT expiry. Leave the cumulative `TIMEOUT` counter (Decision 3) unchanged.
+- [x] 5.2 On either bound expiry, stop the session and set `_started = False` before raising `ConnectionError`. Do not stop on success or `REQUEST_FAILURE` exits. Verify: `__del__` double-stop after explicit stop is safe, and a stopped session either restarts via `start()` on the next search or fails safe through the existing start-failure `ConnectionError` path — never delivering stale events.
+- [x] 5.3 No constants extraction in this change: shared `500` / `> 20` constants are deferred to issue #9 (design Decision 6 review note).
+
+## 6. Re-verification
+
+- [x] 6.1 Run the full test suite plus quality gates for touched files (`pytest`, `ruff check`, `mypy` as configured) — verify all pass, including new sections 4–5 tests with no queue-exhaustion `AssertionError`.
+- [x] 6.2 Run `openspec validate "bound-field-search-timeout" --type change --strict` — verify it passes.
+
+## Workflow follow-up
+
+- Sync the `field-search-timeout` delta spec to main specs and archive the change after sections 4–6 complete and implementation review passes, per project config archive guidance.

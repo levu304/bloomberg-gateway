@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Iterable, Iterator
-from typing import Any, Optional, Union, cast
+from typing import Any, NoReturn, Optional, Union, cast
 
 import blpapi
 import pandas as pd
@@ -82,6 +82,15 @@ class BloombergApi(object):
 
             done = False
             timeout_counts = 0
+            non_progress_counts = 0
+
+            def _raise_timed_out() -> NoReturn:
+                # Stop discards the abandoned request's queued events so a
+                # later search cannot consume them as its own response.
+                self.session.stop()
+                self._started = False
+                raise ConnectionError("Field search timed out waiting for Bloomberg response")
+
             while not done:
                 event = self.session.nextEvent(timeout=500)
                 eventType = event.eventType()
@@ -89,23 +98,29 @@ class BloombergApi(object):
                 if eventType == blpapi.Event.TIMEOUT:
                     timeout_counts += 1
                     if timeout_counts > 20:
-                        raise ConnectionError(
-                            "Field search timed out waiting for Bloomberg response"
-                        )
+                        _raise_timed_out()
                     continue
 
                 if eventType == blpapi.Event.REQUEST_STATUS:
+                    request_failed = False
                     for msg in event:
                         if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
                             # Request has failed, exit
                             print(msg)
 
                             done = True
+                            request_failed = True
                             break
+                    if not request_failed:
+                        non_progress_counts += 1
+                        if non_progress_counts > 20:
+                            _raise_timed_out()
 
                 elif (
                     eventType == blpapi.Event.PARTIAL_RESPONSE or eventType == blpapi.Event.RESPONSE
                 ):
+                    if eventType == blpapi.Event.PARTIAL_RESPONSE:
+                        non_progress_counts = 0
                     for msg in event:
                         fields = msg["fieldData"]
                         for field in fields:
@@ -132,6 +147,10 @@ class BloombergApi(object):
                                 print(f" ERROR: {fieldId} - {errorMsg}")
                                 row = {"fieldId": fieldId, "errorMsg": errorMsg}
                                 rows.append(row)
+                else:
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _raise_timed_out()
                 if eventType == blpapi.Event.RESPONSE:
                     done = True
         return rows

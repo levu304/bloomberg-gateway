@@ -310,6 +310,7 @@ class ScriptedSession:
         try_error: Optional[BaseException] = None,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
+        self.next_event_timeouts: list[Any] = []
         self.try_queue: deque[ScriptedEvent] = deque(try_events if try_events else [])
         self._start_result = start_result
         self._start_async_result = start_async_result
@@ -325,6 +326,7 @@ class ScriptedSession:
         self.services: dict[str, ScriptedService] = {}
 
     def nextEvent(self, timeout: Any = None) -> ScriptedEvent:
+        self.next_event_timeouts.append(timeout)
         if not self.queue:
             raise AssertionError("ScriptedSession event queue exhausted")
         return self.queue.popleft()
@@ -348,6 +350,8 @@ class ScriptedSession:
 
     def stop(self) -> None:
         self.stop_calls += 1
+        # Real session stop discards queued events for abandoned requests.
+        self.queue.clear()
 
     def openService(self, service_name: str) -> bool:
         self.open_service_calls.append(service_name)
@@ -540,8 +544,12 @@ def test_field_search_only_timeouts_raise_connection_error_issue8(
     api = _make_api(monkeypatch, session)
     with pytest.raises(ConnectionError, match="timed out"):
         api.field_search("volume")
-    # Raised on the 21st timeout; remaining timeouts and late RESPONSE stay queued.
-    assert len(session.queue) == 5
+    # Raised on the 21st timeout; session stopped, so the remaining queued
+    # timeouts and the abandoned request's late RESPONSE are discarded.
+    assert session.stop_calls == 1
+    assert len(session.queue) == 0
+    # Every wait carried the 500ms timeout that makes TIMEOUT events occur.
+    assert session.next_event_timeouts == [500] * 21
 
 
 def test_field_search_partial_then_response_returns_all_rows(
@@ -568,6 +576,102 @@ def test_field_search_timeouts_below_bound_then_response_returns_rows(
     session = ScriptedSession(events)
     api = _make_api(monkeypatch, session)
     assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+
+
+def test_field_search_timeouts_exactly_at_bound_then_response_returns_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(20)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [_field_search_row("PX_LAST")]
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_field_search_cumulative_timeouts_across_partials_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(10)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("VOLUME")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(11)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")]),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    # 21 cumulative TIMEOUTs exceed the bound; partials do not reset the count.
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+
+
+def test_field_search_only_session_status_events_raise_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(25)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_field_search_only_non_failure_request_status_events_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(
+            blpapi.Event.REQUEST_STATUS,
+            [ScriptedMessage(message_type="RequestStarted")],
+        )
+        for _ in range(25)
+    ]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert session.stop_calls == 1
+
+
+def test_field_search_partial_response_resets_non_progress_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == [
+        _field_search_row("PX_LAST"),
+        _field_search_row("VOLUME"),
+    ]
+
+
+def test_field_search_after_timeout_stop_later_search_returns_only_own_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    events.append(ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]))
+    session = ScriptedSession(events)
+    api = _make_apibb(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert api._started is False
+    # Stale PX_LAST RESPONSE was discarded with the stopped session; the
+    # restarted session delivers only the new search's own RESPONSE.
+    session.queue.append(
+        ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")])
+    )
+    assert api.field_search("volume") == [_field_search_row("VOLUME")]
+    assert session.start_calls == 2
 
 
 def test_field_search_request_failure_returns_collected_rows(

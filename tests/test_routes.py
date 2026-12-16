@@ -244,3 +244,18 @@ def test_route_value_error_is_returned_as_json_string(
 
     assert response.status_code == 200
     assert response.get_json() == "bad search"
+
+
+def test_route_connection_error_is_returned_as_json_string(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RaisingApiBB(FakeApiBB):
+        def field_search(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise ConnectionError("Field search timed out waiting for Bloomberg response")
+
+    monkeypatch.setattr(app_module, "ApiBB", RaisingApiBB)
+
+    response = client.get("/getFieldSearch?search=x")
+
+    assert response.status_code == 200
+    assert response.get_json() == "Field search timed out waiting for Bloomberg response"

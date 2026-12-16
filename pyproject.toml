@@ -9,6 +9,60 @@ dev = [
     "pandas-stubs==1.5.3.230321",
     "ruff",
     "pre-commit",
+    "pyscn==1.33.4",
+]
+
+# pyscn static analysis (pinned 1.33.4 in dependency-groups.dev above).
+# Spike measurement before enforcement (pyscn analyze --json over
+# Bloomberg_API, Handle_BB_API, tests): dead code 0 findings, clones 47
+# informational pairs, max cyclomatic complexity 27, classes: max CBO 7,
+# max LCOM4 2, one dependency cycle (inside vendored blpapi stubs, see
+# exclude_patterns below). Runtime ~0.2s warm. Baseline entries below
+# follow the coverage ratchet: each carries a reason and an exit criterion.
+# Note: in 1.33.4 `pyscn check` reports clones as informational only and
+# cannot select cbo/lcom/hotspots (those run under `pyscn analyze`); the
+# failing gate is check with complexity, deadcode, clones, deps selected.
+[tool.pyscn.complexity]
+enabled = true
+low_threshold = 9
+medium_threshold = 19
+# Relaxed threshold (baseline): legacy functions exceed the pyscn default
+# max of 10 in blp1.py (27, 24, 15, 12), async_handler.py (16, 14) and
+# process.py (11). 27 is the highest measured legacy complexity.
+# Exit: refactor those functions to <=10 in a separate change, then restore
+# max_complexity = 10 together with a medium_threshold below 10 (pinned
+# pyscn rejects max_complexity <= medium_threshold).
+max_complexity = 27
+
+[tool.pyscn.dead_code]
+enabled = true
+min_severity = "warning"
+
+[tool.pyscn.clones]
+similarity_threshold = 0.65
+min_lines = 8
+
+[tool.pyscn.cbo]
+low_threshold = 3
+medium_threshold = 7
+
+[tool.pyscn.lcom]
+low_threshold = 2
+medium_threshold = 5
+
+[tool.pyscn.analysis]
+recursive = true
+# Baseline exclusions (reason + exit criterion each):
+# - Bloomberg_API/blpapi/*.pyi: vendored blpapi type stubs. Their internal
+#   cycle (blpapi -> message/name -> blpapi) is the only pre-existing
+#   dependency cycle. Exit: remove this pattern when the vendored stubs
+#   are deleted or replaced by an installed blpapi typing package.
+# stock_info.py (issue #22), script.py (issue #27) and test.py are NOT
+# excluded: the spike found no pyscn findings in them (0 dead code,
+# max complexity 2/6/0); those issues are tracked outside pyscn findings.
+exclude_patterns = [
+    "**/blpapi/**",
+    "**/__pycache__/**",
 ]
 
 [tool.ruff]

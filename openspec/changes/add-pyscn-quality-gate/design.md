@@ -114,6 +114,15 @@ The gate then fails on any finding beyond thresholds outside the baseline, inclu
 
 Rollback: remove the dev dependency, the pyscn config section, the CI job, and the hook entry. No production code, data, or deployment artifact depends on pyscn, so rollback is a pure tooling revert.
 
+## Spike Results (2026-12-16, tasks 1.1-1.4)
+
+- Pinned version: pyscn 1.33.4 (latest stable). `requires_python >=3.8`, so no D1 fallback branch was needed: isolated installs verified on Python 3.9.6 and 3.11.17, and `uv sync --locked --dry-run` resolves on both. Wheels: Linux x86_64/aarch64 (`manylinux_2_34`), macOS Apple Silicon only, Windows x64. Intel Mac fallback confirmed upstream: `brew install pyscn` or `go install`.
+- `[tool.pyscn]` in `pyproject.toml` works in 1.33.4 (thresholds and `analysis.exclude_patterns` honored; unknown keys warn). D2 stands — no `.pyscn.toml` needed.
+- `pyscn check` exit codes: 0 pass, 1 quality issues, 2 analysis failed. Check `--select` names: `complexity,deadcode,clones,deps,mockdata,di` (`di` stays off per D4).
+- `pyscn analyze --json` over first-party code: ~0.2s warm (well under the D3 60s hook threshold). Dead code: 0 findings. Clones: 47 pairs. Max complexity 27 (`blp1.py` `get_historical_data`), then 24/16/15/14/12/11 across `blp1.py`/`async_handler.py`/`process.py` — 7 functions over the default max 10. CBO max 7 (medium), LCOM4 max 2. One dependency cycle, inside vendored `blpapi` `.pyi` stubs only.
+- Tool limits found by the spike: `check` reports clones as informational only (never fails), and cannot select cbo/lcom/hotspots/communities (those are `analyze`-only). Gating clones/class-design on failure would need parsing `analyze --json` in CI — left as a follow-up; this change gates complexity/deadcode/deps and reports clones. Complexity has no per-module exclusion in config, so the legacy complexity baseline is a relaxed `max_complexity = 27` threshold with reason/exit criterion in `pyproject.toml`, not file exclusions.
+- `stock_info.py`/`script.py`/`test.py` produced no pyscn findings in the spike, so they are not baselined exclusions; issues #22/#27 remain tracked outside this gate.
+
 ## Open Questions
 
 - Exact `--select` identifier for each analysis in the pinned version (confirmed by `pyscn check --help` in the spike; does not change the spec, which names analyses behaviorally).

@@ -47,3 +47,25 @@ jobs:
 
       - name: Pytest with coverage
         run: uv run pytest --cov
+
+  pyscn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff  # v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install Python 3.11
+        run: uv python install "3.11"
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Pyscn check
+        run: uv run pyscn check --select complexity,deadcode,deps Bloomberg_API Handle_BB_API tests

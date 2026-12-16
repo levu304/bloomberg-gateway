@@ -46,8 +46,8 @@ from the repo root:
 uv sync
 ```
 
-Run the full local gate (ruff check, ruff format, strict mypy, pytest) —
-the same commands CI runs:
+Run the full local gate (ruff check, ruff format, strict mypy, pyscn,
+pytest) — the same commands CI runs:
 
 ```
 uv run pre-commit run --all-files
@@ -59,8 +59,18 @@ Or run each check individually:
 uv run ruff check
 uv run ruff format --check
 uv run mypy Bloomberg_API Handle_BB_API tests
+uv run pyscn check --select complexity,deadcode,deps Bloomberg_API Handle_BB_API tests
 uv run pytest --cov
 ```
+
+pyscn is pinned in the root dev dependency group (`pyscn==1.33.4`); its
+thresholds and legacy baseline live in `[tool.pyscn]` in `pyproject.toml`.
+The dependency carries a platform marker excluding macOS x86_64 (no PyPI
+wheel exists for Intel Macs), so `uv sync` works there without pyscn.
+On Intel Macs install the binary with `brew install pyscn` or
+`go install github.com/ludo-technologies/pyscn/cmd/pyscn@v1.33.4`, run
+`pyscn check` directly, and skip the hook with
+`SKIP=pyscn uv run pre-commit run --all-files`.
 
 Tests need no Bloomberg terminal: `tests/conftest.py` installs a fake
 `blpapi` module and sets `ENV=test`. Coverage is measured only on the

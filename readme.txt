@@ -1,1 +1,0 @@
-docker run -it -p 5555:5000 -e ENV='production' -e TZ='Asia/Ho_Chi_Minh' --add-host=host.docker.internal:host-gateway 489f0398197cc896216e59a6281c2226671548a87ea25fb447b1124cf43177d1

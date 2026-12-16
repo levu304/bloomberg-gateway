@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "c4-diagrams": {
+      "commit": "15aa67841421805c221747702839d1edfce9f950",
+      "computedHash": "d019afe10da5ee3a1a9301287a2c710e7914d2343fc85188b642fd89cb7676d2",
+      "skillPath": ".agents/skills/c4-diagrams/SKILL.md",
+      "source": "intent-driven-dev/skills",
+      "sourceType": "github"
+    },
+    "grill-me": {
+      "commit": "15aa67841421805c221747702839d1edfce9f950",
+      "computedHash": "ae5af68feccb5e86b50179641598729295d079bf35489aa745be0436252e3cd9",
+      "skillPath": ".agents/skills/grill-me/SKILL.md",
+      "source": "intent-driven-dev/skills",
+      "sourceType": "github"
+    },
+    "test-driven-development": {
+      "commit": "57d90c8b288b6d87787e6451f24af6e095ef4488",
+      "computedHash": "521e792df0e2def3e38141e5336fe642e1f3bda1991a4b8e7b7be131d9e4a113",
+      "skillPath": "skills/test-driven-development/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "uv": {
+      "commit": "5909ea5a409ca1c5cd089c5129fcd0c3467cf67f",
+      "computedHash": "dc731173401706ae12ce2e71d1b4b088149af9f0c5b7023301e11f0a16474380",
+      "skillPath": "plugins/astral/skills/uv/SKILL.md",
+      "source": "astral-sh/agent-plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

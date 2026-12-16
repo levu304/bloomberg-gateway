@@ -366,7 +366,7 @@ class BloombergApi(object):
                             continue
                         security = msg.getElement(blpapi.Name("securityData"))
                         ticker = (
-                            security.getElementAsString("security")
+                            security.getElementAsString(blpapi.Name("security"))
                             if security.hasElement(blpapi.Name("security"))
                             else None
                         )
@@ -382,12 +382,16 @@ class BloombergApi(object):
                             )
                             row: dict[str, Any] = {"ticker": ticker, "date": date_str}
                             for field in fields:
-                                if f.hasElement(field):
+                                if f.hasElement(blpapi.Name(field)):
                                     try:
-                                        row[field] = f.getElement(field).getValueAsString()
+                                        row[field] = f.getElement(
+                                            blpapi.Name(field)
+                                        ).getValueAsString()
                                     except Exception:
                                         # Fall back to generic string of value
-                                        row[field] = str(f.getElement(field).getValue())
+                                        row[field] = str(
+                                            f.getElement(blpapi.Name(field)).getValue()
+                                        )
                             items.append(row)
 
                 if ev.eventType() == blpapi.Event.RESPONSE:
@@ -528,14 +532,15 @@ class BloombergApi(object):
                     try:
                         if processMiscEvents(msg):
                             return
-                        if not msg.hasElement(fld):
+                        if not msg.hasElement(blpapi.Name(fld)):
                             continue
-                        if msg.getElement(fld).isNull():
+                        if msg.getElement(blpapi.Name(fld)).isNull():
                             continue
 
+                        cid = msg.correlationId()
                         yield {
                             **{
-                                "TICKER": msg.correlationId().value(),
+                                "TICKER": cid.value() if cid is not None else None,
                                 "FIELD": fld,
                             },
                             **{

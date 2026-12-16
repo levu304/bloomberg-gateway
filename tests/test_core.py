@@ -196,9 +196,11 @@ class FakeRequest:
         self._elements: dict[str, ScriptedElement] = {}
 
     def set(self, name: str, value: Any) -> None:
+        assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
         self.calls.append(("set", str(name), value))
 
     def append(self, name: str, value: Any) -> None:
+        assert isinstance(name, blpapi.Name), f"expected Name, got {type(name).__name__}"
         self.calls.append(("append", str(name), value))
 
     def getElement(self, name: str) -> ScriptedElement:
@@ -232,6 +234,7 @@ class ScriptedMessage:
         correlation_value: Any = None,
         element_as_string: Optional[Mapping[str, str]] = None,
         request_id: Any = None,
+        has_correlation_id: bool = True,
     ) -> None:
         self._children: list[ScriptedElement] = list(children) if children else []
         self._message_type = message_type
@@ -242,6 +245,7 @@ class ScriptedMessage:
             dict(element_as_string) if element_as_string else {}
         )
         self._request_id = request_id
+        self._has_correlation_id = has_correlation_id
 
     def messageType(self) -> blpapi.Name:
         return blpapi.Name(self._message_type)
@@ -273,7 +277,9 @@ class ScriptedMessage:
             return self._element_as_string[key]
         return self.getElement(key).getValueAsString()
 
-    def correlationId(self) -> blpapi.CorrelationId:
+    def correlationId(self) -> Optional[blpapi.CorrelationId]:
+        if not self._has_correlation_id:
+            return None
         return blpapi.CorrelationId(self._correlation_value)
 
     def correlationIds(self) -> list[blpapi.CorrelationId]:
@@ -390,8 +396,8 @@ class ScriptedSession:
 class TickItem(dict[str, Any]):
     """Tick payload item: dict access plus ``getElementAsString`` (tick handler)."""
 
-    def getElementAsString(self, elem_name: str) -> str:
-        return str(self[elem_name])
+    def getElementAsString(self, elem_name: Any) -> str:
+        return str(self[str(elem_name)])
 
 
 class ScriptedAsyncSession:
@@ -934,6 +940,14 @@ def test_failure_classification_misc_event_strings() -> None:
     assert "DataLoss" in loss_result
     assert "ACB-topic" in loss_result
     assert processMiscEvents(cast(blpapi.Message, ScriptedMessage(message_type="OK"))) is False
+
+
+def test_process_misc_events_data_loss_without_correlation_id_reports_none_topic() -> None:
+    loss = ScriptedMessage(message_type="DataLoss", has_correlation_id=False)
+    result = processMiscEvents(cast(blpapi.Message, loss))
+    assert isinstance(result, str)
+    assert "DataLoss" in result
+    assert "lost for topic None" in result
 
 
 def test_print_contact_support_message(capsys: pytest.CaptureFixture[str]) -> None:

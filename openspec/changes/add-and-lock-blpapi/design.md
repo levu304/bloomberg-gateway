@@ -43,14 +43,14 @@ Boundaries and assumptions from the sketch:
 
 - `uv lock` records `blpapi==3.26.11.1` with its Bloomberg-index source; `uv sync --locked` installs it in dev, CI, and Docker.
 - One install path everywhere: delete the Dockerfile `uv pip install` step and `BLPAPI_VERSION` ARG.
-- Workspace Python floor >=3.10 coherently across member `requires-python`, ruff, mypy, and the CI matrix.
+- Workspace Python floor >=3.10 with a <3.12 ceiling, coherently across member `requires-python`, ruff, mypy, and the CI matrix.
 - Type checking against the installed `blpapi` package; vendored stubs and their config baselines deleted.
 
 **Non-Goals:**
 
 - No `blpapi` version upgrade (3.26.11.1 is latest and already production).
 - No application code changes and no production behavior change.
-- No Python ceiling modernization (pandas 1.5.3 pins predate 3.12; pre-existing, untouched).
+- No Python 3.12+ support modernization (pandas 1.5.3 pins predate 3.12; pin upgrades untouched). The `<3.12` ceiling in D4 only makes unsupported versions fail at resolution; it does not add 3.12+ support.
 - No attempt to make real `blpapi` importable on macOS arm64 + Python 3.11 or other native-module-mismatched environments; upstream wheel limits, identical in kind to today's Docker-only availability.
 
 ## Decisions
@@ -76,11 +76,15 @@ The wheel ships `py.typed` with inline annotations (partial: e.g. 22 of 35 defs 
 
 Amendment after the implementation spike (205 errors against the installed package): `mypy_path = "Bloomberg_API"` is retained, but only for sibling bare imports (`import utils`, `from process import ...`), which it also served; with the stubs deleted it no longer supplies any `blpapi` types. The installed package's `__init__` re-exports (`Session`, `Event`, `Message`, ...) are not explicit under strict mypy's implicit-reexport rule, so a per-module override sets `no_implicit_reexport = false` for `blpapi` only. Remaining errors are real-type mismatches at call sites: `str` arguments where the API requires `Name`, handler return `bool` where `None` is required, and one `CorrelationId | None` dereference. Those call sites are fixed to the real types (see proposal Impact); test fakes normalize `Name` arguments with `str(...)`.
 
+Post-implementation review amendment (PR #54, OCR delegate): strict mypy stayed green while bare `str` arguments remained on `Any`-typed receivers — the `blp1.py` historical loop (`getElementAsString("security")`, field-name loops), the `blp1.py` market-data loop (`msg.hasElement(fld)` / `getElement(fld)`), and the `async_handler.py` tick loop (`item.getElementAsString("type")`) — plus a second unguarded `CorrelationId` dereference at `blp1.py:538`. Completion is therefore verified by grep for bare-string element access and by fake assertions on argument type (tasks §6.1/6.3), not by mypy alone; the remaining call sites wrap arguments in `blpapi.Name(...)` (including `Name(field)`/`Name(fld)` variables) and guard the remaining `CorrelationId`.
+
 Verification gate: the full strict mypy run must pass against the installed package. Do not silently keep or restore the stubs: the modified requirement commits to types from the installed package.
 
-### D4: Raise the floor to >=3.10 everywhere the floor is stated
+### D4: Raise the floor to >=3.10 and cap below 3.12 everywhere the floor is stated
 
-Both members: `requires-python = ">=3.10"`. Root config: ruff `target-version = "py310"`, mypy `python_version = "3.10"`. CI: matrix oldest version 3.9 → 3.10 (newest stays 3.11). Grep for any other `3.9` pins (pre-commit config, docs) and update only floor statements. No upper cap is added: the pre-existing resolution behavior for >3.11 (pandas 1.5.3 has no newer wheels) is unchanged by this change.
+Both members: `requires-python = ">=3.10,<3.12"`. Root config: ruff `target-version = "py310"`, mypy `python_version = "3.10"`. CI: matrix oldest version 3.9 → 3.10 (newest stays 3.11). Grep for any other `3.9` pins (pre-commit config, docs) and update only floor statements.
+
+Amendment after PR #54 review: an upper cap is added, reversing the original no-cap stance. The lock contains only cp310/cp311 wheels for `pandas==1.5.3` and `aiohttp==3.8.4`; without a cap, a 3.12+ sync falls back to sdist builds and fails obscurely instead of failing resolution, which contradicts the requirement that unsupported versions be rejected by the floor declaration. Pin upgrades for 3.12+ support remain out of scope (see Non-Goals).
 
 Alternative rejected: keep >=3.9 with a marker on the dependency — see D2; it also leaves type checking and ruff targeting a version the locked `blpapi` cannot support.
 
@@ -99,6 +103,7 @@ Delete the `BLPAPI_VERSION` ARG and the `uv pip install ... blpapi` RUN block. T
 - [Sync/build now depends on Bloomberg index availability in dev and CI, not only Docker] → The index is public and unauthenticated; exposure is the same class as the Docker build today. A sync outage blocks environment setup, never the gate run itself (which stays offline after sync, fake-based).
 - [mypy strict fails against the installed partially-annotated `blpapi`] → D3 verification gate; branch is stop-and-amend-spec, not silent stub retention.
 - [Lock regeneration churns unrelated pins] → `uv lock` without `--upgrade` reuses existing locked versions; review the `uv.lock` diff in the PR and confirm only the `blpapi` subtree changes materially.
+- [`Any`-typed `blpapi` receivers (event/message iteration, dict-style access) mute strict mypy, so real-type mismatches survive a green gate] → D3 amendment; completion verified by grep for bare-string element access and by fake assertions on argument type (tasks §6).
 
 ## Migration Plan
 

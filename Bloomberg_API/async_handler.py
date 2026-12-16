@@ -272,7 +272,7 @@ class IntradayTickEventHandler(object):
                     dict_temp = {
                         "ticker": self.ticker,
                         "time": item["time"],
-                        "type": item.getElementAsString("type"),
+                        "type": item.getElementAsString(blpapi.Name("type")),
                         "value": item["value"],
                         "size": item["size"],
                     }

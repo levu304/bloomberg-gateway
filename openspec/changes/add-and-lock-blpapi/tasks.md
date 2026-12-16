@@ -26,3 +26,11 @@
 
 - [x] 5.1 Run the documented local quality gate from a locked sync (lint, format check, strict mypy, pyscn, test suite); verify every check passes, including the test that imports the app with the fake `blpapi` and no live session
 - [x] 5.2 Confirm `uv sync --locked` under Python 3.9 is rejected by the new floor (resolution error naming the >=3.10 requirement); verify the error output
+
+## 6. Review findings (PR #54 OCR delegate review)
+
+- [x] 6.1 Wrap the remaining bare-`str` element accessors in `blpapi.Name(...)`: `blp1.py` historical loop (`getElementAsString(Name("security"))`, `hasElement`/`getElement` with `Name(field)`), `blp1.py` market-data loop (`msg.hasElement`/`getElement` with `Name(fld)`), and `async_handler.py` tick loop (`item.getElementAsString(Name("type"))`); verify by grep that no bare-string or bare-variable `hasElement`/`getElement`/`getElementAsString` call remains in `Bloomberg_API` outside comments
+- [x] 6.2 Guard the remaining `CorrelationId` dereference in `blp1.py` market-data loop (same `cid is not None` pattern as `process.py`), so a missing correlation id cannot raise or silently drop the tick via the surrounding `except`
+- [x] 6.3 Pin the new branches in tests: let the test fake express `correlationId()` returning `None` and add the DataLoss-without-correlation-id scenario from the spec delta; make `FakeRequest.set`/`append` assert the recorded argument is a `Name` instance (not only normalize via `str(...)`) so bare-`str` regressions on test-driven paths fail the suite
+- [x] 6.4 Cap `requires-python` to `>=3.10,<3.12` in both members and re-run `uv lock`; verify `uv lock --check` passes, sync under Python 3.12 is rejected at resolution, and sync under 3.10/3.11 still resolves with no unrelated pin changes
+- [x] 6.5 Re-run the full local quality gate from a locked sync (lint, format check, strict mypy, pyscn, test suite); verify every check passes and update the PR body verification counts if they change

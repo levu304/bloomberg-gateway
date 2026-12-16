@@ -1,4 +1,6 @@
 import asyncio
+import math
+import time
 from datetime import datetime, timedelta
 from typing import Any, Optional, Union, cast
 
@@ -32,6 +34,7 @@ class IntradayBarEventHandler(object):
         self._process_time(start_datetime, end_datetime)
         self.kwargs = kwargs
         self.bEnd = False
+        self.error: Optional[str] = None
 
     def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
         # if no end_date_time and no start_date_time, set default start_date_time to now - interval
@@ -71,11 +74,20 @@ class IntradayBarEventHandler(object):
             for message in event:
                 if message.messageType() == blpapi.Name("SessionStarted"):
                     session.openServiceAsync("//blp/refdata", blpapi.CorrelationId(self.ticker))
+                elif message.messageType() in (
+                    blpapi.Name("SessionStartupFailure"),
+                    blpapi.Name("SessionTerminated"),
+                ):
+                    self.error = str(message.messageType())
+                    self.bEnd = True
 
         elif event_type == blpapi.Event.SERVICE_STATUS:
             # print(f"Processing {self.ticker} SERVICE_STATUS event")
             for message in event:
-                if message.correlationIds()[
+                if message.messageType() == blpapi.Name("ServiceOpenFailure"):
+                    self.error = str(message.messageType())
+                    self.bEnd = True
+                elif message.correlationIds()[
                     0
                 ].value() == self.ticker and message.messageType() == blpapi.Name("ServiceOpened"):
                     # Construct and issue a Request
@@ -165,6 +177,7 @@ class IntradayTickEventHandler(object):
         self.tz = tz
         self.ticker_price: list[dict[str, Any]] = []
         self.bEnd = False
+        self.error: Optional[str] = None
         self._process_time(start_datetime, end_datetime)
 
     def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
@@ -204,12 +217,21 @@ class IntradayTickEventHandler(object):
                 # print(message)
                 if message.messageType() == blpapi.Name("SessionStarted"):
                     session.openServiceAsync("//blp/refdata", blpapi.CorrelationId(self.ticker))
+                elif message.messageType() in (
+                    blpapi.Name("SessionStartupFailure"),
+                    blpapi.Name("SessionTerminated"),
+                ):
+                    self.error = str(message.messageType())
+                    self.bEnd = True
 
         elif event_type == blpapi.Event.SERVICE_STATUS:
             # print(f"Processing {self.ticker} SERVICE_STATUS event")
             for message in event:
                 # print(message)
-                if message.correlationIds()[
+                if message.messageType() == blpapi.Name("ServiceOpenFailure"):
+                    self.error = str(message.messageType())
+                    self.bEnd = True
+                elif message.correlationIds()[
                     0
                 ].value() == self.ticker and message.messageType() == blpapi.Name("ServiceOpened"):
                     # Construct and issue a Request
@@ -275,8 +297,11 @@ async def process_intra(
     data_type: str,
     ticker: str,
     eventType: Union[str, list[str]] = "TRADE",
+    timeout: float = 60.0,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
     end_datetime = kwargs.pop("end_datetime", None)
     interval = kwargs.pop("interval", 1)
@@ -297,10 +322,13 @@ async def process_intra(
         raise ConnectionError("Failed to start async session.")
 
     try:
-        # global bEnd
+        deadline = time.monotonic() + timeout
         while not handler.bEnd:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Intraday {data_type} request timed out for {ticker}")
             await asyncio.sleep(0)
+        if handler.error is not None:
+            raise ConnectionError(f"{handler.error} for {ticker}")
+        return handler.get_price()
     finally:
         session.stop()
-        prices = handler.get_price()
-        return prices

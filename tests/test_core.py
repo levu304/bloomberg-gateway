@@ -1587,20 +1587,105 @@ def test_process_intra_start_async_false_raises_connection_error(
     assert ScriptedAsyncSession.instances[0].stop_calls == 0
 
 
-def test_process_intra_never_ending_handler_returns_empty_after_cancel(
+def test_process_intra_times_out_when_handler_never_reaches_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Pin: handler never sets bEnd, so process_intra loops on sleep(0) forever;
-    # cancelling via wait_for enters finally, which returns collected prices
-    # (empty here) and stops the session instead of propagating cancellation.
+    # Issue #7 regression: handler never sets bEnd, so the fetch must raise
+    # TimeoutError at its own deadline instead of spinning forever.
     _reset_async_session(monkeypatch, [])
 
     async def run() -> Any:
         return await asyncio.wait_for(
-            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"]),
-            timeout=0.2,
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], timeout=0.05),
+            timeout=2,
         )
 
-    prices = asyncio.run(run())
-    assert prices == []
+    with pytest.raises(TimeoutError, match="timed out"):
+        asyncio.run(run())
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_process_intra_rejects_invalid_timeout_before_session_start(
+    monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    _reset_async_session(monkeypatch, [])
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], timeout=timeout),
+            timeout=2,
+        )
+
+    with pytest.raises(ValueError, match="timeout.*positive"):
+        asyncio.run(run())
+    assert ScriptedAsyncSession.instances == []
+
+
+def test_process_intra_cancellation_propagates_and_stops_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_async_session(monkeypatch, [])
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], timeout=60.0)
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        await asyncio.wait({task}, timeout=2)
+        assert task.done()
+        assert task.cancelled()
+
+    asyncio.run(run())
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+@pytest.mark.parametrize(
+    "event_type,message_type",
+    [
+        (blpapi.Event.SESSION_STATUS, "SessionStartupFailure"),
+        (blpapi.Event.SESSION_STATUS, "SessionTerminated"),
+        (blpapi.Event.SERVICE_STATUS, "ServiceOpenFailure"),
+    ],
+)
+def test_process_intra_terminal_failure_raises_connection_error_promptly(
+    monkeypatch: pytest.MonkeyPatch, kind: str, event_type: int, message_type: str
+) -> None:
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+    _reset_async_session(
+        monkeypatch,
+        [ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)])],
+    )
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg, timeout=60.0),
+            timeout=2,
+        )
+
+    with pytest.raises(ConnectionError, match=message_type):
+        asyncio.run(run())
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_process_intra_response_error_returns_collected_prices_promptly(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+    msg = ScriptedMessage(
+        py_value={"responseError": "bad ticker"},
+        payload={"responseError": "bad ticker"},
+    )
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg, timeout=60.0),
+            timeout=2,
+        )
+
+    assert asyncio.run(run()) == []
     assert ScriptedAsyncSession.instances[0].stop_calls == 1

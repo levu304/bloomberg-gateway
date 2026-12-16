@@ -1,7 +1,7 @@
 version: "3.7"
 services:
     blp_api:
-        build: "Bloomberg_API/"
+        build: { context: ".", dockerfile: "Bloomberg_API/Dockerfile" }
         container_name: "blb_api"
         restart: "always"
         environment:

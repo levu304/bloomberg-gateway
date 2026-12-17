@@ -1071,3 +1071,112 @@ def test_tripped_breaker_refuses_weight_zero_routes(
     _assert_429_shape(response)
     assert pool.slots_used == 0
     pool.shutdown()
+
+
+# --- quota remediation: full route matrix + historical validation -------------
+
+
+@pytest.mark.parametrize(("path", "_method"), ROUTE_CASES)
+def test_tripped_breaker_refuses_all_sixteen_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, _method: str
+) -> None:
+    # WHY: breaker coverage is seat-wide; any route slipping the gate would
+    # keep spending pool slots and sends into an exhausted seat.
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get(path)
+    _assert_429_shape(response)
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("path", "budget", "expected_remaining"),
+    [
+        # refdata: 2 tickers x 3 fields = 6
+        ("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3", 10, 4),
+        # historical: 2 x 1 x 7 daily periods = 14
+        (
+            "/getHistorical?tickers=A&tickers=B&fields=F1&start_date=20240101&end_date=20240107",
+            20,
+            6,
+        ),
+        # index historical: 1 x 1 x 2 daily periods = 2
+        (
+            "/getIndexHistorical?indices=VNINDEX&fields=F1&start_date=20240101&end_date=20240102",
+            10,
+            8,
+        ),
+        # bulk: 1 x 3 = 3 nominal
+        ("/getBulk?tickers=A&fields=F1&fields=F2&fields=F3", 10, 7),
+        # index bulk: 1 x 2 = 2 nominal
+        ("/getIndexBulk?indices=VNINDEX&fields=F1&fields=F2", 10, 8),
+        # Sedol: 2 tickers x 4 fixed fields = 8
+        ("/getSedol?tickers=A&tickers=B", 10, 2),
+        # index field: 1 x 3 = 3
+        ("/getIndexField?indices=VNINDEX&fields=F1&fields=F2&fields=F3", 10, 7),
+        # historical weekly periodicity over 8 inclusive days: 1 x 1 x 2 = 2
+        (
+            "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=20240108"
+            "&periodicitySelection=WEEKLY",
+            10,
+            8,
+        ),
+    ],
+)
+def test_weighted_routes_consume_expected_budget(
+    monkeypatch: pytest.MonkeyPatch, path: str, budget: int, expected_remaining: int
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=budget)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert guard.remaining() == expected_remaining
+    pool.shutdown()
+
+
+def test_historical_periodicity_selection_forwarded_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _CapturingApi(FakeApiBB):
+        def get_historical_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"method": "get_historical_data"}
+
+    client, guard, pool = _quota_client(monkeypatch, budget=10, api_class=_CapturingApi)
+    response = client.get(
+        "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=20240108"
+        "&periodicitySelection=WEEKLY"
+    )
+    assert response.status_code == 200
+    assert captured.get("periodicitySelection") == "WEEKLY"
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/getHistorical?fields=PX_LAST&start_date=20240101&end_date=20240102",
+        "/getHistorical?tickers=A&start_date=20240101&end_date=20240102",
+        "/getHistorical?tickers=A&fields=F1&start_date=banana&end_date=20240102",
+        "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=banana",
+        "/getIndexHistorical?indices=VNINDEX&fields=F1&start_date=banana&end_date=20240102",
+        "/getIndexHistorical?indices=VNINDEX&start_date=20240101&end_date=20240102",
+    ],
+)
+def test_malformed_historical_input_400_before_admission_even_while_tripped(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # WHY: validation precedes admission on historical routes too, so bad
+    # input is never masked by a 429 and never consumes budget.
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    guard.trip()
+    before = guard.remaining()
+    response = client.get(path)
+    assert response.status_code == 400
+    assert guard.remaining() == before
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()

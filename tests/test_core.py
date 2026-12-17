@@ -29,7 +29,7 @@ from process import (
     rec_events,
 )
 from pytz import timezone as pytz_timezone
-from quota_guard import QuotaExceededError
+from quota_guard import QuotaExceededError, QuotaGuard, set_active_quota_guard
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 
@@ -3888,3 +3888,186 @@ def test_get_intraday_data_limit_propagates_not_swallowed(
 
     with pytest.raises(QuotaExceededError, match="LIMIT"):
         asyncio.run(run())
+
+
+# --- quota remediation: REQUEST_FAILURE delivery + kill-switch ----------------
+
+_DAILY_LIMIT_PY: dict[str, Any] = {
+    "responseError": {
+        "category": "LIMIT",
+        "subcategory": "DAILY_LIMIT_REACHED",
+        "message": "daily limit reached",
+    }
+}
+
+
+def _quota_failure_event(py_value: Any = None) -> ScriptedEvent:
+    return ScriptedEvent(
+        blpapi.Event.REQUEST_STATUS,
+        [
+            ScriptedMessage(
+                message_type="RequestFailure",
+                py_value=_DAILY_LIMIT_PY if py_value is None else py_value,
+            )
+        ],
+    )
+
+
+class _DisabledActiveGuard:
+    def __enter__(self) -> None:
+        set_active_quota_guard(QuotaGuard(enabled=False))
+
+    def __exit__(self, *args: Any) -> None:
+        set_active_quota_guard(None)
+
+
+def test_rec_events_request_failure_daily_limit_raises_quota_and_marks_abnormal() -> None:
+    # WHY: exhaustion delivered as REQUEST_FAILURE must trip like RESPONSE
+    # delivery, not degrade to the generic abort/empty result.
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession([_quota_failure_event()])
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        list(rec_events(cast(blpapi.Session, session), process_ref, on_abnormal))
+    assert calls == [True]
+
+
+def test_historical_request_failure_daily_limit_raises_quota_not_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([_quota_failure_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    assert api.invalidated is True
+
+
+def test_bql_request_failure_daily_limit_raises_quota_not_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([_quota_failure_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_bql_data(expression="get(id)")
+    assert api.invalidated is True
+
+
+def test_field_search_request_status_daily_limit_raises_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([_quota_failure_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.field_search("volume")
+    assert api.invalidated is True
+
+
+def test_historical_request_failure_workflow_review_keeps_generic_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: WORKFLOW_REVIEW_NEEDED is not seat exhaustion; REQUEST_FAILURE
+    # handling for it stays the pre-guard generic abort.
+    payload = {
+        "responseError": {
+            "category": "LIMIT",
+            "subcategory": "WORKFLOW_REVIEW_NEEDED",
+            "code": -4002,
+        }
+    }
+    session = ScriptedSession([_quota_failure_event(payload)])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to retrieve historical") as exc_info:
+        api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    assert not isinstance(exc_info.value, QuotaExceededError)
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_process_intra_request_status_daily_limit_raises_quota(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+    msg = ScriptedMessage(message_type="RequestFailure", py_value=_DAILY_LIMIT_PY)
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.REQUEST_STATUS, [msg])])
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg, timeout=60.0),
+            timeout=2,
+        )
+
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        asyncio.run(run())
+
+
+def test_disabled_guard_refdata_limit_keeps_legacy_empty_and_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: kill-switch = full legacy: no quota raise, and the pooled session
+    # is not discarded for a RESPONSE LIMIT alone.
+    api = _make_api(monkeypatch, ScriptedSession([_limit_event()]))
+    with _DisabledActiveGuard():
+        result = api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    assert result == []
+    assert api.invalidated is False
+
+
+def test_disabled_guard_intraday_mixed_limit_and_success_returns_partial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: with the guard off, intraday keeps the legacy per-ticker skip:
+    # the LIMIT ticker contributes nothing, successful tickers still return.
+    limit_msg = ScriptedMessage(
+        py_value=_DAILY_LIMIT_PY, payload={"responseError": {"category": "LIMIT"}}
+    )
+    success_msg = ScriptedMessage(
+        payload={
+            "barData": {
+                "barTickData": [
+                    {
+                        "time": "2024-01-01T09:00:00",
+                        "open": 10.0,
+                        "high": 11.0,
+                        "low": 9.0,
+                        "close": 10.5,
+                        "numEvents": 3,
+                        "volume": 300,
+                    }
+                ]
+            }
+        }
+    )
+    limit_event = ScriptedEvent(blpapi.Event.RESPONSE, [limit_msg])
+    success_event = ScriptedEvent(blpapi.Event.RESPONSE, [success_msg])
+
+    class _MixedAsyncSession:
+        def __init__(self, options: Any = None, handler: Any = None) -> None:
+            self.handler = handler
+            self.ticker = getattr(getattr(handler, "__self__", None), "ticker", None)
+            self.stop_calls = 0
+
+        def startAsync(self) -> bool:
+            self.handler(limit_event if self.ticker == "BAD" else success_event, self)
+            return True
+
+        def stop(self) -> bool:
+            self.stop_calls += 1
+            return True
+
+        def openServiceAsync(self, *args: Any) -> None:
+            pass
+
+        def getService(self, *args: Any) -> Any:
+            return ScriptedService()
+
+        def sendRequest(self, *args: Any) -> None:
+            pass
+
+    api = _make_api(monkeypatch, ScriptedSession())
+    monkeypatch.setattr(blpapi, "Session", _MixedAsyncSession)
+    with _DisabledActiveGuard():
+
+        async def run() -> Any:
+            return await api.get_intraday_data("bar", ["BAD", "GOOD"], "TRADE")
+
+        results = asyncio.run(run())
+    rows = [row for sublist in results for row in sublist]
+    assert [row["ticker"] for row in rows] == ["GOOD"]

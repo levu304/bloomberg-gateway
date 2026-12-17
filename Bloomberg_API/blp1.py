@@ -205,6 +205,9 @@ class BloombergApi(object):
                         failure = msg
                         break
                 if failure is not None:
+                    # Daily-exhaustion LIMIT in REQUEST_FAILURE trips the
+                    # quota path instead of the generic abort below.
+                    raise_if_quota_limit(failure)
                     try:
                         detail = failure.toPy()
                     except Exception:
@@ -283,6 +286,7 @@ class BloombergApi(object):
                         request_failed = False
                         for msg in event:
                             if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                                raise_if_quota_limit(msg)
                                 # Request has failed, exit
                                 print(msg)
 

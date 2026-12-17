@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 PRSV_COLS: list[str] = [
@@ -135,6 +135,34 @@ def validate_tickers(tickers: Sequence[str]) -> None:
 def validate_fields(fields: Sequence[str]) -> None:
     """Raise ValueError unless 1..MAX_FIELDS fields are supplied."""
     _validate_list(fields, "fields", MAX_FIELDS, required=True)
+
+
+def _parse_historical_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text).date()
+    except ValueError:
+        return None
+
+
+def validate_historical_dates(start_date: Any, end_date: Any) -> None:
+    """Raise ValueError unless both dates are present and parseable."""
+    for name, value in (("start_date", start_date), ("end_date", end_date)):
+        if _parse_historical_date(value) is None:
+            raise ValueError(f"{name}: must be a parseable date, got {value!r}")
 
 
 def validate_event_types(event_types: Sequence[str]) -> None:

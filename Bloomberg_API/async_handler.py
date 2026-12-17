@@ -8,7 +8,7 @@ import blpapi
 import nest_asyncio
 from overrides import proc_elms
 from pytz import timezone
-from quota_guard import QuotaExceededError, is_quota_limit
+from quota_guard import QuotaExceededError, is_quota_limit, quota_guard_enabled
 
 nest_asyncio.apply()
 
@@ -132,7 +132,7 @@ class IntradayBarEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    if is_quota_limit(msgDict):
+                    if is_quota_limit(msgDict) and quota_guard_enabled():
                         self.quota_exceeded = True
                     else:
                         responseError = msg["responseError"]
@@ -157,6 +157,14 @@ class IntradayBarEventHandler(object):
             self.bEnd = True
 
         else:
+            # REQUEST_STATUS delivery: a daily LIMIT ends this ticker; it
+            # trips the fetch only when the guard is enabled.
+            if event_type == blpapi.Event.REQUEST_STATUS:
+                for msg in event:
+                    if is_quota_limit(msg):
+                        if quota_guard_enabled():
+                            self.quota_exceeded = True
+                        self.bEnd = True
             print("Unexpected Event Type", event_type)
 
     def get_price(self) -> list[dict[str, Any]]:
@@ -267,7 +275,7 @@ class IntradayTickEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    if is_quota_limit(msgDict):
+                    if is_quota_limit(msgDict) and quota_guard_enabled():
                         self.quota_exceeded = True
                     else:
                         responseError = msg["responseError"]
@@ -291,6 +299,14 @@ class IntradayTickEventHandler(object):
             self.bEnd = True
 
         else:
+            # REQUEST_STATUS delivery: a daily LIMIT ends this ticker; it
+            # trips the fetch only when the guard is enabled.
+            if event_type == blpapi.Event.REQUEST_STATUS:
+                for msg in event:
+                    if is_quota_limit(msg):
+                        if quota_guard_enabled():
+                            self.quota_exceeded = True
+                        self.bEnd = True
             print("Unexpected Event Type", event_type)
 
     def get_price(self) -> list[dict[str, Any]]:

@@ -1,5 +1,6 @@
 """Quota guard unit tests: breaker, budget admission, weights, classifier."""
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -12,7 +13,9 @@ from quota_guard import (
     estimated_periods,
     historical_weight,
     is_quota_limit,
+    raise_if_quota_limit,
     refdata_weight,
+    set_active_quota_guard,
 )
 from utils import resolve_quota_settings
 
@@ -226,6 +229,107 @@ def test_classifier_tolerates_broken_element_values() -> None:
 
     msg = _El("msg", children=[_El("responseError", children=[_Bad("category", "LIMIT")])])
     assert is_quota_limit(msg) is False
+
+
+def test_workflow_review_limit_is_not_daily_exhaustion() -> None:
+    # WHY: the 2026-12-17 terminal probe returned LIMIT/WORKFLOW_REVIEW_NEEDED
+    # on every refdata request; treating it as exhaustion would false-trip the
+    # breaker for a full day.
+    payload = {
+        "responseError": {
+            "category": "LIMIT",
+            "subcategory": "WORKFLOW_REVIEW_NEEDED",
+            "code": -4002,
+            "message": "workflow review needed",
+        }
+    }
+    assert is_quota_limit(payload) is False
+    assert is_quota_limit({"responseError": {"category": "LIMIT", "code": -4002}}) is False
+
+
+def test_daily_exhaustion_limit_is_quota() -> None:
+    payload = {
+        "responseError": {
+            "category": "LIMIT",
+            "subcategory": "DAILY_LIMIT_REACHED",
+            "message": "daily limit reached",
+        }
+    }
+    assert is_quota_limit(payload) is True
+
+
+def test_mixed_order_dict_non_limit_category_never_masks_nested_response_error() -> None:
+    # WHY: dict key order must not hide a nested exhaustion responseError
+    # behind an unrelated leading category key.
+    payload = {
+        "category": "OTHER",
+        "responseError": {"category": "LIMIT", "subcategory": "DAILY_LIMIT_REACHED"},
+    }
+    assert is_quota_limit(payload) is True
+
+
+def test_workflow_review_limit_in_element_tree_is_not_quota() -> None:
+    msg = _El(
+        "msg",
+        children=[
+            _El(
+                "responseError",
+                children=[
+                    _El("category", "LIMIT"),
+                    _El("subcategory", "WORKFLOW_REVIEW_NEEDED"),
+                    _El("code", -4002),
+                ],
+            )
+        ],
+    )
+    assert is_quota_limit(msg) is False
+
+
+def test_broken_element_is_logged_miss(caplog: pytest.LogCaptureFixture) -> None:
+    class _Bad(_El):
+        def getValue(self) -> Any:
+            raise ValueError("boom")
+
+    msg = _El("msg", children=[_El("responseError", children=[_Bad("category", "LIMIT")])])
+    with caplog.at_level(logging.WARNING, logger="quota_guard"):
+        assert is_quota_limit(msg) is False
+    assert any(
+        "quota" in record.getMessage().lower() or "element" in record.getMessage().lower()
+        for record in caplog.records
+    )
+
+
+def test_raise_if_quota_limit_gated_by_active_guard() -> None:
+    payload = {"responseError": {"category": "LIMIT", "subcategory": "DAILY_LIMIT_REACHED"}}
+    set_active_quota_guard(QuotaGuard(enabled=False))
+    try:
+        raise_if_quota_limit(payload)  # disabled: legacy handling, no raise
+        with pytest.raises(QuotaExceededError):
+            set_active_quota_guard(QuotaGuard(enabled=True))
+            raise_if_quota_limit(payload)
+    finally:
+        set_active_quota_guard(None)
+
+
+@pytest.mark.parametrize("bad_budget", [0, -1, True, 1.5, "10"])
+def test_guard_constructor_rejects_non_positive_budget(bad_budget: Any) -> None:
+    with pytest.raises(ValueError):
+        QuotaGuard(budget=bad_budget)
+
+
+def test_reset_info_reads_clock_once() -> None:
+    calls: list[int] = []
+
+    def clock() -> datetime:
+        calls.append(1)
+        # Second read would cross midnight; pair must stay on one read.
+        return Day0 if len(calls) == 1 else Day0 + timedelta(days=1)
+
+    guard = QuotaGuard(budget=None, enabled=True, clock=clock)
+    reset_at, retry_after = guard.reset_info()
+    assert len(calls) == 1
+    assert reset_at.isoformat() == "2026-12-18T00:00:00+00:00"
+    assert retry_after == 14 * 3600
 
 
 def test_classifier_reads_message_topy_when_no_element_tree() -> None:

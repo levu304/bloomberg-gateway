@@ -65,6 +65,11 @@ def rec_events(
             else:
                 for msg in ev:
                     message_type = msg.messageType()
+                    if message_type == blpapi.Names.REQUEST_FAILURE:
+                        # Daily-exhaustion LIMIT in REQUEST_FAILURE: raise
+                        # (when guard enabled) instead of the generic
+                        # abnormal return; the except below marks abnormal.
+                        raise_if_quota_limit(msg)
                     if message_type in (
                         blpapi.Names.SESSION_TERMINATED,
                         blpapi.Names.SESSION_STARTUP_FAILURE,

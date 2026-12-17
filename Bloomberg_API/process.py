@@ -5,6 +5,7 @@ from typing import Any, Optional, Union
 import blpapi
 import numpy as np
 from blpapi import Names
+from quota_guard import raise_if_quota_limit
 
 
 def rec_events(
@@ -91,6 +92,8 @@ def process_ref(msg: blpapi.message.Message, **kwargs: Any) -> Iterator[OrderedD
     Returns:
         dict
     """
+    # LIMIT responses carry no securityData; raise instead of yielding [].
+    raise_if_quota_limit(msg)
     data = None
     if msg.hasElement(blpapi.Name("securityData")):
         data = msg.getElement(blpapi.Name("securityData"))

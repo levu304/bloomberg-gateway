@@ -56,6 +56,49 @@ override. Caveat: every reference-data request returned
 latency — re-measure successful-data latency after workflow approval before
 enabling production data routes.
 
+Daily quota guard: Bloomberg enforces a daily hit quota per terminal seat,
+shared with human terminal users. When any path (refdata, bulk, historical,
+BQL, field search, intraday bar/tick, index variants) receives a
+`responseError` with category `LIMIT`, the gateway trips a per-process
+breaker and answers that request — and every subsequent request until the
+next process-local midnight (`TZ`) — with HTTP 429
+`{"error": "bloomberg_daily_quota_exceeded", "reset_at": <next local
+midnight ISO>}` plus a `Retry-After` header in seconds. Refusals happen
+after input validation and before any session-pool lease, so a refused
+request sends nothing to Bloomberg. Non-LIMIT `responseError` handling is
+unchanged.
+
+- `BLOOMBERG_DAILY_HIT_BUDGET` — positive integer daily hit budget.
+  Admitted requests consume estimated weight: refdata/index-field and
+  bulk `tickers × fields` (bulk nominal), historical `tickers × fields ×
+  estimated periods` (range and periodicity, rounded up); intraday, BQL,
+  field search, index members, vwap, and stock info weigh `0`. A request
+  over the remaining budget gets the same 429 without consuming budget.
+  Unset, empty, invalid, or non-positive values disable counting
+  (breaker-only mode) and never fail startup. No numeric default ships:
+  the seat cap is unknown until measured (below).
+- `BLOOMBERG_QUOTA_GUARD_ENABLED=off` — kill switch: bypasses admission,
+  breaker tripping, and 429 mapping, restoring legacy behavior. Use it
+  for a classifier false positive; otherwise roll back by redeploying
+  the prior image. Restarting the process also clears breaker and
+  counters (the breaker re-trips on the next upstream `LIMIT`).
+
+State is in-memory per serving process and resets on restart, so the
+deployment must stay a single container/process on the terminal host;
+multiple processes would each spend against their own unseen share of
+the seat budget. The breaker (not the counter) is the backstop for
+invisible human usage: it bounds overshoot to the first refused request
+after the seat exhausts, whoever burned the quota.
+
+Sizing the budget from `WAPI<GO>` on the terminal (ops follow-up): record
+the daily cap, used hits, and the reset timezone; confirm the reset
+boundary against the container `TZ` midnight assumption; snapshot used
+hits daily for 5–10 days; derive the human reserve (typical human daily
+usage plus headroom); then set `BLOOMBERG_DAILY_HIT_BUDGET = cap −
+reserve`. Sanity-check historical weight estimates against observed
+daily hit deltas for known requests and adjust if they diverge. Until
+this is done, ship breaker-only (budget unset).
+
 Add a dependency to a workspace member (this updates that member's
 `pyproject.toml` and `uv.lock`):
 

@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any, ClassVar
 
 import app as app_module
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 from flask import jsonify
 from flask.testing import FlaskClient
+from quota_guard import QuotaExceededError, QuotaGuard
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 from utils import resolve_pool_settings
@@ -930,3 +932,142 @@ def test_production_main_shuts_down_pool_on_normal_termination(
     monkeypatch.setattr(app_module, "env", "production")
     app_module.main()
     assert calls == ["serve", "shutdown"]
+
+
+# --- quota guard route integration (bloomberg-quota-guard) ---------------------
+
+_QUOTA_NOW = datetime(2026, 12, 17, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _quota_client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    budget: int | None = None,
+    enabled: bool = True,
+    api_class: type[FakeApiBB] = FakeApiBB,
+) -> tuple[FlaskClient, QuotaGuard, SessionPool]:
+    monkeypatch.setattr(app_module, "ApiBB", api_class)
+    monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    pool = _install_test_pool(monkeypatch)
+    guard = QuotaGuard(budget=budget, enabled=enabled, clock=lambda: _QUOTA_NOW)
+    monkeypatch.setattr(app_module, "quota_guard", guard)
+    return app_module.app.test_client(), guard, pool
+
+
+def _assert_429_shape(response: Any) -> None:
+    assert response.status_code == 429
+    assert response.get_json() == {
+        "error": "bloomberg_daily_quota_exceeded",
+        "reset_at": "2026-12-18T00:00:00+00:00",
+    }
+    assert response.headers["Retry-After"] == str(14 * 3600)
+
+
+def test_tripped_breaker_refuses_weight_zero_route_without_lease_or_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: field search weighs 0 yet must still hard-refuse while tripped,
+    # spending no pool slot and creating no Bloomberg session.
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get("/getFieldSearch?search=volume")
+    _assert_429_shape(response)
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    assert pool.idle_count == 0
+    pool.shutdown()
+
+
+def test_over_budget_refdata_refused_without_consuming_or_leasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=5)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3")
+    _assert_429_shape(response)
+    assert guard.remaining() == 5
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()
+
+
+def test_in_budget_refdata_admitted_and_consumes_weight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3")
+    assert response.status_code == 200
+    assert response.get_json() == {"method": "get_field_data"}
+    assert guard.remaining() == 4
+    pool.shutdown()
+
+
+def test_tripping_request_itself_returns_429_and_trips_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class QuotaApiBB(FakeApiBB):
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            raise QuotaExceededError("Bloomberg daily quota exceeded (LIMIT)")
+
+    client, guard, pool = _quota_client(monkeypatch, api_class=QuotaApiBB)
+    response = client.get("/getField?tickers=A&fields=PX_LAST")
+    _assert_429_shape(response)
+    assert guard.tripped is True
+    # Follow-up weight-0 request refused before any new session is created.
+    instances = len(FakeApiBB.instances)
+    follow = client.get("/getBQL?expression=x")
+    _assert_429_shape(follow)
+    assert len(FakeApiBB.instances) == instances
+    pool.shutdown()
+
+
+def test_validation_400_precedes_quota_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    guard.trip()
+    response = client.get("/getField?fields=PX_LAST")  # no tickers: validation wins
+    assert response.status_code == 400
+    pool.shutdown()
+
+
+def test_guard_disabled_restores_legacy_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    class QuotaApiBB(FakeApiBB):
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            raise QuotaExceededError("Bloomberg daily quota exceeded (LIMIT)")
+
+    client, guard, pool = _quota_client(monkeypatch, budget=1, enabled=False, api_class=QuotaApiBB)
+    # Legacy: ConnectionError (quota subclass) surfaces as the 200 string.
+    response = client.get("/getField?tickers=A&fields=PX_LAST")
+    assert response.status_code == 200
+    assert response.get_json() == "Bloomberg daily quota exceeded (LIMIT)"
+    assert guard.tripped is False
+    pool.shutdown()
+
+
+def test_guard_disabled_admits_over_budget_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=1, enabled=False)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2")
+    assert response.status_code == 200
+    assert guard.consumed == 0  # disabled guard counts nothing
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/getBar?tickers=ACB&eventTypes=TRADE",
+        "/getTick?tickers=ACB&eventTypes=TRADE",
+        "/getBQL?expression=x",
+        "/getFieldSearch?search=volume",
+        "/getIndexMember/VNINDEX",
+        "/ACB/vwap?start_time=09:00:00",
+        "/getInfo",
+    ],
+)
+def test_tripped_breaker_refuses_weight_zero_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get(path)
+    _assert_429_shape(response)
+    assert pool.slots_used == 0
+    pool.shutdown()

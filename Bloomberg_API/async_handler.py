@@ -8,6 +8,7 @@ import blpapi
 import nest_asyncio
 from overrides import proc_elms
 from pytz import timezone
+from quota_guard import QuotaExceededError, is_quota_limit
 
 nest_asyncio.apply()
 
@@ -35,6 +36,7 @@ class IntradayBarEventHandler(object):
         self.kwargs = kwargs
         self.bEnd = False
         self.error: Optional[str] = None
+        self.quota_exceeded = False
 
     def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
         # if no end_date_time and no start_date_time, set default start_date_time to now - interval
@@ -130,8 +132,11 @@ class IntradayBarEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    if is_quota_limit(msgDict):
+                        self.quota_exceeded = True
+                    else:
+                        responseError = msg["responseError"]
+                        print(f"REQUEST FAILED: {responseError}")
                     continue
 
                 data = msg["barData"]["barTickData"]
@@ -176,6 +181,7 @@ class IntradayTickEventHandler(object):
         self.ticker_price: list[dict[str, Any]] = []
         self.bEnd = False
         self.error: Optional[str] = None
+        self.quota_exceeded = False
         self._process_time(start_datetime, end_datetime)
 
     def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
@@ -261,8 +267,11 @@ class IntradayTickEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    if is_quota_limit(msgDict):
+                        self.quota_exceeded = True
+                    else:
+                        responseError = msg["responseError"]
+                        print(f"REQUEST FAILED: {responseError}")
                     continue
 
                 data = msg["tickData"]["tickData"]
@@ -323,6 +332,8 @@ async def process_intra(
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Intraday {data_type} request timed out for {ticker}")
             await asyncio.sleep(0)
+        if handler.quota_exceeded:
+            raise QuotaExceededError("Bloomberg daily quota exceeded (LIMIT responseError)")
         if handler.error is not None:
             raise ConnectionError(f"{handler.error} for {ticker}")
         return handler.get_price()

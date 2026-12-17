@@ -29,6 +29,7 @@ from process import (
     rec_events,
 )
 from pytz import timezone as pytz_timezone
+from quota_guard import QuotaExceededError
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 
@@ -3740,3 +3741,150 @@ def test_process_intra_response_error_returns_collected_prices_promptly(
 
     assert asyncio.run(run()) == []
     assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+# --- quota LIMIT detection (bloomberg-quota-guard) ---------------------------
+
+
+def _limit_message() -> ScriptedMessage:
+    return ScriptedMessage(
+        [
+            el(
+                "responseError",
+                children=[el("category", "LIMIT"), el("message", "daily limit reached")],
+            )
+        ]
+    )
+
+
+def _limit_event() -> ScriptedEvent:
+    return ScriptedEvent(blpapi.Event.RESPONSE, [_limit_message()])
+
+
+def test_process_ref_limit_response_raises_quota_error() -> None:
+    # WHY: a LIMIT response carries no securityData; yielding [] would make
+    # quota exhaustion indistinguishable from legitimately empty data.
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        list(process_ref(cast(blpapi.Message, _limit_message())))
+
+
+def test_process_ref_non_limit_response_error_still_yields_nothing() -> None:
+    msg = ScriptedMessage([el("responseError", children=[el("category", "BAD_SECURITIES")])])
+    assert list(process_ref(cast(blpapi.Message, msg))) == []
+
+
+def test_rec_events_limit_marks_abnormal_and_raises_quota_error() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession([_limit_event()])
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        list(
+            rec_events(
+                cast(blpapi.Session, session),
+                process_ref,
+                on_abnormal,
+            )
+        )
+    # Abnormal-completion discard semantics preserved: pooled session dropped.
+    assert calls == [True]
+
+
+def test_field_data_limit_raises_quota_error_not_generic(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = ScriptedSession([_limit_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    assert api.invalidated is True
+
+
+def test_bulk_data_limit_raises_quota_error_not_generic(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = ScriptedSession([_limit_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"])
+    assert api.invalidated is True
+
+
+def test_historical_limit_raises_quota_error_not_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([_limit_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    assert api.invalidated is True
+
+
+def test_bql_limit_raises_quota_error_not_generic(monkeypatch: pytest.MonkeyPatch) -> None:
+    msg = ScriptedMessage(
+        py_value=json.dumps({"responseError": {"category": "LIMIT", "message": "quota"}})
+    )
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.get_bql_data(expression="get(id)")
+    assert api.invalidated is True
+
+
+def test_field_search_limit_raises_quota_error_not_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([_limit_event()])
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        api.field_search("volume")
+    assert api.invalidated is True
+
+
+def test_field_search_non_limit_response_error_keeps_legacy_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg = ScriptedMessage(
+        py_value={"responseError": {"category": "OTHER"}},
+        payload={"fieldData": []},
+    )
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    api = _make_api(monkeypatch, session)
+    assert api.field_search("volume") == []
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_process_intra_limit_raises_quota_error(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    # WHY: intraday print-and-continue turned quota exhaustion into an empty
+    # success; the fetch must surface it so routes can trip and return 429.
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+    msg = ScriptedMessage(
+        py_value={"responseError": {"category": "LIMIT", "message": "quota"}},
+        payload={"responseError": {"category": "LIMIT"}},
+    )
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg, timeout=60.0),
+            timeout=2,
+        )
+
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        asyncio.run(run())
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_get_intraday_data_limit_propagates_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # WHY: get_intraday_data filters per-ticker exceptions into empty results;
+    # a quota LIMIT must escape that filter or routes return 200 [] again.
+    msg = ScriptedMessage(
+        py_value={"responseError": {"category": "LIMIT"}},
+        payload={"responseError": {"category": "LIMIT"}},
+    )
+    api = _make_api(monkeypatch, ScriptedSession())
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+
+    async def run() -> Any:
+        return await api.get_intraday_data(kind, "ACB", event_arg, timeout=60.0)
+
+    with pytest.raises(QuotaExceededError, match="LIMIT"):
+        asyncio.run(run())

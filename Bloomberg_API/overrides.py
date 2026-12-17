@@ -105,6 +105,7 @@ MAX_TICKERS = 100
 MAX_FIELDS = 100
 MAX_EVENT_TYPES = 10
 MAX_DURATION_SECONDS = 2592000
+MAX_INTERVAL_MINUTES = 1440
 MAX_RANGE_DAYS = 30
 
 _ELEMENT_KEYS: frozenset[str] = frozenset(ELEM_KEYS) | frozenset(ELEM_KEYS.values())
@@ -171,11 +172,15 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
     The range check is skipped when either datetime is unparseable.
     """
     if "interval" in params:
-        parse_int_param(params["interval"], "interval")
+        interval = parse_int_param(params["interval"], "interval")
+        if not 1 <= interval <= MAX_INTERVAL_MINUTES:
+            raise ValueError(f"interval: must be between 1 and {MAX_INTERVAL_MINUTES}, got {interval}")
     if "duration" in params:
         duration = parse_int_param(params["duration"], "duration")
         if duration > MAX_DURATION_SECONDS:
             raise ValueError(f"duration: at most {MAX_DURATION_SECONDS} allowed, got {duration}")
+        if duration < 1:
+            raise ValueError(f"duration: at least 1 allowed, got {duration}")
     if "start_datetime" in params and "end_datetime" in params:
         fmt = "%Y-%m-%dT%H:%M:%S"
         try:

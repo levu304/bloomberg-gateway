@@ -210,6 +210,12 @@ class BloombergApi(object):
                         if non_progress_counts > 20:
                             _abort("stalled without progress waiting for Bloomberg response")
             else:
+                for msg in ev:
+                    if msg.messageType() in (
+                        blpapi.Names.SESSION_TERMINATED,
+                        blpapi.Names.SESSION_STARTUP_FAILURE,
+                    ):
+                        _abort(f"{msg.messageType()} from Bloomberg")
                 non_progress_counts += 1
                 if non_progress_counts > 20:
                     _abort("stalled without progress waiting for Bloomberg response")
@@ -243,9 +249,10 @@ class BloombergApi(object):
                 timeout_counts = 0
                 non_progress_counts = 0
 
-                def _raise_timed_out() -> NoReturn:
-                    # Stop discards abandoned events; failure must not mask timeout.
-                    self._invalidate_and_stop("field search timeout")
+                def _raise_aborted() -> NoReturn:
+                    # Stop discards abandoned events; failure must not mask the
+                    # abort error. All abort causes keep this existing message.
+                    self._invalidate_and_stop("field search abort")
                     raise ConnectionError("Field search timed out waiting for Bloomberg response")
 
                 while not done:
@@ -255,7 +262,7 @@ class BloombergApi(object):
                     if eventType == blpapi.Event.TIMEOUT:
                         timeout_counts += 1
                         if timeout_counts > 20:
-                            _raise_timed_out()
+                            _raise_aborted()
                         continue
 
                     if eventType == blpapi.Event.REQUEST_STATUS:
@@ -272,7 +279,7 @@ class BloombergApi(object):
                         if not request_failed:
                             non_progress_counts += 1
                             if non_progress_counts > 20:
-                                _raise_timed_out()
+                                _raise_aborted()
 
                     elif (
                         eventType == blpapi.Event.PARTIAL_RESPONSE
@@ -307,9 +314,15 @@ class BloombergApi(object):
                                     row = {"fieldId": fieldId, "errorMsg": errorMsg}
                                     rows.append(row)
                     else:
+                        for msg in event:
+                            if msg.messageType() in (
+                                blpapi.Names.SESSION_TERMINATED,
+                                blpapi.Names.SESSION_STARTUP_FAILURE,
+                            ):
+                                _raise_aborted()
                         non_progress_counts += 1
                         if non_progress_counts > 20:
-                            _raise_timed_out()
+                            _raise_aborted()
                     if eventType == blpapi.Event.RESPONSE:
                         done = True
             except BaseException:

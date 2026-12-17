@@ -40,3 +40,9 @@
 
 - [x] 7.1 Invalidate pooled sessions when a synchronous native service open returns false or raises. Cover field search, reference field and bulk data, historical data, and BQL. Preserve existing results and errors without retry. Test fresh checkout after confirmed stop and quarantine after unconfirmed stop.
 - [x] 7.2 Release synchronous route leases before JSON serialization. With a one-slot pool and blocked serialization, verify another checkout succeeds. Verify successful response status and JSON body stay unchanged and serialization failures leave no lease held.
+
+## 8. PR #70 review follow-ups
+
+- [x] 8.1 Bound non-progress in `rec_events`. Test field and bulk reads with partial rows followed by unrelated events or empty partial responses. Verify the exact cutoff, reset on a row-yielding partial, unchanged timeout limit, preserved result shapes, and fresh checkout from a one-slot pool after confirmed stop.
+- [x] 8.2 End field search, historical, and BQL receives immediately on session termination or startup failure. Test both messages for each reader, with no extra poll, unchanged connection-error response shape, and no return of the invalidated session to idle.
+- [x] 8.3 Run the existing fake-backed quality gates after 8.1 and 8.2. Retain coverage for confirmed stop, quarantine, and chained index requests. Record results before requesting another review.

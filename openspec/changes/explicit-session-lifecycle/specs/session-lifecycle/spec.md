@@ -57,6 +57,30 @@ After an incomplete receive or a session failure that leaves reuse uncertain, th
 - **THEN** the reader invalidates the session and ends iteration without another event poll
 - **AND** the caller receives rows already collected in the existing result format
 
+### Requirement: Stalled reference receives release capacity
+Field and bulk readers SHALL end iteration on the 21st consecutive non-timeout event that is neither a final response nor a partial response that yields rows. A row-yielding partial response SHALL reset this counter. Timeout events SHALL retain their existing independent limit and SHALL NOT reset the no-progress counter. On either limit, the reader SHALL invalidate the session and preserve collected rows in the existing result format.
+
+#### Scenario: Non-terminal events stall a reference receive
+- **GIVEN** a one-slot pool and a field or bulk request that has collected partial rows
+- **WHEN** 21 consecutive non-timeout events arrive without a final response or a row-yielding partial response
+- **THEN** the reader ends without another poll and returns the collected rows in the existing format
+- **AND** after confirmed stop, another caller can check out a fresh session
+
+#### Scenario: Partial rows reset the no-progress counter
+- **WHEN** a partial response yields rows after 20 counted events without progress
+- **THEN** the reader continues and allows 20 more counted events without progress before the next counted event ends iteration
+
+### Requirement: Terminal session events end synchronous reads immediately
+Field search, historical, and BQL readers SHALL invalidate the session and exit through their existing connection-error paths upon observing `SESSION_TERMINATED` or `SESSION_STARTUP_FAILURE` before the final response. They SHALL NOT poll for another event following either message.
+
+#### Scenario: Terminal session message precedes the final response
+- **WHEN** field search, historical, or BQL receives either terminal session message before the final response
+- **THEN** the request returns through its existing connection-error path without another poll
+- **AND** the pool does not return the invalidated session to idle
+
+### Requirement: Follow-on requests do not reuse abandoned sessions
+If a composite operation proceeds after an incomplete receive, it SHALL use a fresh session for its next send.
+
 #### Scenario: Follow-on request within one route
 - **WHEN** index member lookup abandons its receive and the route proceeds to another synchronous request
 - **THEN** the next request does not use the invalidated session

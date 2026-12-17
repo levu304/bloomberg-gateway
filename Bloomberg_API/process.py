@@ -19,12 +19,14 @@ def rec_events(
     Args:
         func: must be generator function
         on_abnormal: called once if completion is unconfirmed (timeout break,
-            terminal/failure message, or interrupted parsing/iteration)
+            non-progress stall, terminal/failure message, or interrupted
+            parsing/iteration)
         **kwargs: arguments for input function
     Yields:
         Elements of Bloomberg responses
     """
     timeout_counts = 0
+    non_progress_counts = 0
     responses = [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]
     timeout = kwargs.pop("timeout", 500)
     abnormal = False
@@ -40,11 +42,20 @@ def rec_events(
         while True:
             ev = session.nextEvent(timeout=timeout)
             if ev.eventType() in responses:
+                yielded = False
                 for msg in ev:
                     for r in func(msg=msg, **kwargs):
+                        yielded = True
                         yield r
                 if ev.eventType() == blpapi.Event.RESPONSE:
                     break
+                if yielded:
+                    non_progress_counts = 0
+                else:
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _mark_abnormal()
+                        break
             elif ev.eventType() == blpapi.Event.TIMEOUT:
                 timeout_counts += 1
                 if timeout_counts > 20:
@@ -60,6 +71,10 @@ def rec_events(
                     ):
                         _mark_abnormal()
                         return
+                non_progress_counts += 1
+                if non_progress_counts > 20:
+                    _mark_abnormal()
+                    break
     except GeneratorExit:
         _mark_abnormal()
         raise

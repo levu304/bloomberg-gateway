@@ -103,6 +103,7 @@ class CountingApiBB(FakeApiBB):
     """FakeApiBB recording calls to the four validated data methods."""
 
     calls: list[str] = []
+    last_kwargs: dict[str, Any] = {}
 
     def get_field_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         type(self).calls.append("get_field_data")
@@ -114,15 +115,18 @@ class CountingApiBB(FakeApiBB):
 
     async def get_bar_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         type(self).calls.append("get_bar_data")
+        type(self).last_kwargs = kwargs
         return {"method": "get_bar_data"}
 
     async def get_tick_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         type(self).calls.append("get_tick_data")
+        type(self).last_kwargs = kwargs
         return {"method": "get_tick_data"}
 
 
 def _counting_client(monkeypatch: pytest.MonkeyPatch) -> FlaskClient:
     CountingApiBB.calls = []
+    CountingApiBB.last_kwargs = {}
     monkeypatch.setattr(app_module, "ApiBB", CountingApiBB)
     return app_module.app.test_client()
 
@@ -210,6 +214,67 @@ def test_get_bar_malformed_interval_rejected_with_400(
     assert response.status_code == 400
     assert "interval" in str(response.get_json())
     assert CountingApiBB.calls == []
+
+
+BAD_INTRADAY_PARAMS: list[tuple[str, str]] = [
+    ("interval", "abc"),
+    ("interval", ""),
+    ("interval", "0"),
+    ("interval", "1441"),
+    ("duration", "abc"),
+    ("duration", "0"),
+    ("duration", "-3600"),
+]
+
+
+@pytest.mark.parametrize("route", ["/getBar", "/getTick"])
+@pytest.mark.parametrize(("name", "value"), BAD_INTRADAY_PARAMS)
+def test_intraday_bad_interval_duration_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch, route: str, name: str, value: str
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"{route}?tickers=ACB&eventTypes=TRADE&{name}={value}")
+    assert response.status_code == 400
+    assert name in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+@pytest.mark.parametrize(
+    ("route", "method", "query", "expected"),
+    [
+        ("/getBar", "get_bar_data", "interval=5&duration=3600", {"interval": 5, "duration": 3600}),
+        (
+            "/getTick",
+            "get_tick_data",
+            "interval=5&duration=3600",
+            {"interval": 5, "duration": 3600},
+        ),
+        ("/getBar", "get_bar_data", "interval=1", {"interval": 1}),
+        ("/getBar", "get_bar_data", "interval=1440", {"interval": 1440}),
+        ("/getTick", "get_tick_data", "interval=1", {"interval": 1}),
+        ("/getTick", "get_tick_data", "interval=1440", {"interval": 1440}),
+        ("/getBar", "get_bar_data", "", {}),
+        ("/getTick", "get_tick_data", "", {}),
+    ],
+)
+def test_intraday_valid_interval_duration_forwarded_as_int(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    method: str,
+    query: str,
+    expected: dict[str, int],
+) -> None:
+    counted = _counting_client(monkeypatch)
+    suffix = f"&{query}" if query else ""
+    response = counted.get(f"{route}?tickers=ACB&eventTypes=TRADE{suffix}")
+    assert response.status_code == 200
+    assert CountingApiBB.calls == [method]
+    for key, want in expected.items():
+        assert CountingApiBB.last_kwargs[key] == want
+        assert isinstance(CountingApiBB.last_kwargs[key], int)
+    for absent in ("interval", "duration"):
+        if absent not in expected:
+            assert absent not in CountingApiBB.last_kwargs
 
 
 def test_get_bar_range_over_30_days_rejected_within_accepted(

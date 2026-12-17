@@ -195,6 +195,19 @@ def test_validate_intraday_window_duration_cap_and_malformed() -> None:
         overrides.validate_intraday_window({"duration": "abc"})
 
 
+def test_validate_intraday_window_interval_and_duration_bounds() -> None:
+    # WHY: blp1 documents interval 1..1440 minutes; duration<=0 yields empty/inverted window.
+    overrides.validate_intraday_window({"interval": "1"})
+    overrides.validate_intraday_window({"interval": str(overrides.MAX_INTERVAL_MINUTES)})
+    overrides.validate_intraday_window({"duration": "1"})
+    for bad in ({"interval": "0"}, {"interval": "-5"}, {"interval": "1441"}):
+        with pytest.raises(ValueError, match="interval"):
+            overrides.validate_intraday_window(bad)
+    for bad in ({"duration": "0"}, {"duration": "-3600"}):
+        with pytest.raises(ValueError, match="duration"):
+            overrides.validate_intraday_window(bad)
+
+
 def test_validate_intraday_window_range_bound() -> None:
     overrides.validate_intraday_window(
         {"start_datetime": "2024-01-01T00:00:00", "end_datetime": "2024-01-31T00:00:00"}

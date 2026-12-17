@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Optional
 
@@ -7,6 +8,29 @@ import pandas as pd
 def resolve_env(config: Mapping[str, Any]) -> str:
     # Exact "production" only; unset/empty/unknown fall back to development (issue #10).
     return "production" if config.get("ENV") == "production" else "development"
+
+
+def resolve_pool_settings(config: Mapping[str, Any]) -> tuple[int, float]:
+    """Return (pool size, checkout wait seconds); invalid values use defaults."""
+    size = 2
+    raw_size = config.get("BLOOMBERG_SYNC_POOL_SIZE")
+    try:
+        if not isinstance(raw_size, bool):
+            parsed_size = int(str(raw_size).strip())
+            if parsed_size > 0:
+                size = parsed_size
+    except (TypeError, ValueError):
+        pass
+    wait = 1.0
+    raw_wait = config.get("BLOOMBERG_SYNC_POOL_WAIT_SECONDS")
+    try:
+        if not isinstance(raw_wait, bool):
+            parsed_wait = float(str(raw_wait).strip())
+            if math.isfinite(parsed_wait) and parsed_wait > 0:
+                wait = parsed_wait
+    except (TypeError, ValueError):
+        pass
+    return size, wait
 
 
 def fmt_dt(dt: Any, fmt: str = "%Y-%m-%d") -> str:

@@ -24,21 +24,98 @@ logger = logging.getLogger(__name__)
 
 class BloombergApi(object):
     def __init__(self) -> None:
+        self.session: blpapi.Session = cast(blpapi.Session, None)
+        self.sessionOptions: blpapi.SessionOptions = cast(blpapi.SessionOptions, None)
         self._started = False
-        self.sessionOptions = blpapi.SessionOptions()
-        self.sessionOptions.setServerHost(blpHost)
-        self.sessionOptions.setClientMode(2)
-        self.session = blpapi.Session(self.sessionOptions)
+        self._invalidated = False
+        self._stopped = False
+        self._closed = False
+        self._close_ok = True
+        self._create_session()
+
+    def _create_session(self) -> None:
+        options = blpapi.SessionOptions()
+        options.setServerHost(blpHost)
+        options.setClientMode(2)
+        self.sessionOptions = options
+        self.session = blpapi.Session(options)
+        self._started = False
+        self._invalidated = False
+        self._stopped = False
+
+    @property
+    def invalidated(self) -> bool:
+        return bool(getattr(self, "_invalidated", False))
+
+    def _mark_invalidated(self) -> None:
+        self._invalidated = True
+
+    def _stop_session(self, cause: str) -> bool:
+        session = getattr(self, "session", None)
+        if session is None or getattr(self, "_stopped", True):
+            self._started = False
+            return True
+        try:
+            session.stop()
+        except Exception:
+            logger.exception("Failed to stop Bloomberg session on %s", cause)
+            self._started = False
+            return False
+        self._stopped = True
+        self._started = False
+        return True
+
+    def _invalidate_and_stop(self, cause: str) -> bool:
+        """Mark reuse unsafe and stop; log stop failure, never raise."""
+        self._mark_invalidated()
+        return self._stop_session(cause)
+
+    def close(self) -> bool:
+        """Stop session once. Return True when stop is confirmed or no session."""
+        if getattr(self, "_closed", False):
+            return bool(getattr(self, "_close_ok", True))
+        self._closed = True
+        if getattr(self, "session", None) is None:
+            self._close_ok = True
+            return True
+        ok = self._stop_session("close")
+        self._close_ok = ok
+        if not ok:
+            self._mark_invalidated()
+        return ok
 
     def __del__(self) -> None:
-        """Exit session the class instance is being destroyed."""
-        self.session.stop()
+        """Guarded finalizer for legacy callers; pooled use never relies on it."""
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "BloombergApi":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     def start(self) -> None:
-        """Start the blpapi.Session and open relevant services."""
+        """Start session, creating a fresh native session after invalidation/stop."""
+        if getattr(self, "_started", False) and not self.invalidated:
+            return
+        if getattr(self, "_closed", False):
+            raise ConnectionError("Bloomberg session is closed")
+        if (
+            getattr(self, "session", None) is None
+            or self.invalidated
+            or getattr(self, "_stopped", False)
+        ):
+            if getattr(self, "session", None) is not None and not getattr(self, "_stopped", True):
+                self._stop_session("session refresh")
+            self._create_session()
+        session = self.session
+        assert session is not None
         if not self._started:
             try:
-                started = self.session.start()
+                started = session.start()
                 self._started = bool(started)
             except Exception as e:
                 self._started = False
@@ -73,14 +150,8 @@ class BloombergApi(object):
         non_progress_counts = 0
 
         def _abort(cause: str) -> NoReturn:
-            # Stop discards the abandoned request's queued events so a
-            # later call cannot consume them as its own response.
-            # Guarded: a stop failure must not mask the abort error.
-            try:
-                self.session.stop()
-            except Exception:
-                logger.exception("Failed to stop Bloomberg session on %s abort", cause)
-            self._started = False
+            # Stop discards abandoned events; failure must not mask abort error.
+            self._invalidate_and_stop(f"{cause} abort")
             raise ConnectionError(f"{request_label} aborted: {cause}")
 
         while True:
@@ -152,14 +223,8 @@ class BloombergApi(object):
             non_progress_counts = 0
 
             def _raise_timed_out() -> NoReturn:
-                # Stop discards the abandoned request's queued events so a
-                # later search cannot consume them as its own response.
-                # Guarded: a stop failure must not mask the timeout error.
-                try:
-                    self.session.stop()
-                except Exception:
-                    logger.exception("Failed to stop Bloomberg session on field search timeout")
-                self._started = False
+                # Stop discards abandoned events; failure must not mask timeout.
+                self._invalidate_and_stop("field search timeout")
                 raise ConnectionError("Field search timed out waiting for Bloomberg response")
 
             while not done:
@@ -181,6 +246,7 @@ class BloombergApi(object):
 
                             done = True
                             request_failed = True
+                            self._mark_invalidated()
                             break
                     if not request_failed:
                         non_progress_counts += 1
@@ -266,6 +332,7 @@ class BloombergApi(object):
             ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
             ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
+        completed = False
         try:
             self.session.sendRequest(req)
 
@@ -274,12 +341,15 @@ class BloombergApi(object):
             current_batch = []
             batch_frames = []
 
-            for entry in rec_events(self.session, func=process_ref, **kwargs):
+            for entry in rec_events(
+                self.session, func=process_ref, on_abnormal=self._mark_invalidated, **kwargs
+            ):
                 current_batch.append(entry)
                 if len(current_batch) >= batch_size:
                     batch_frames.append(pd.DataFrame(current_batch))
                     current_batch = []
 
+            completed = not self.invalidated
             if current_batch:
                 batch_frames.append(pd.DataFrame(current_batch))
 
@@ -294,6 +364,8 @@ class BloombergApi(object):
             result.columns.name = None
             return result.to_dict("records")
         except Exception as e:
+            if not completed:
+                self._mark_invalidated()
             logger.exception("Error while getting field data")
             raise ConnectionError("Failed to retrieve field data from Bloomberg") from e
 
@@ -339,11 +411,17 @@ class BloombergApi(object):
             ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
             ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
+        completed = False
         try:
             self.session.sendRequest(req)
-            res = list(rec_events(self.session, process_ref, **kwargs))
+            res = list(
+                rec_events(self.session, process_ref, on_abnormal=self._mark_invalidated, **kwargs)
+            )
+            completed = not self.invalidated
             return res
         except Exception as e:
+            if not completed:
+                self._mark_invalidated()
             logger.exception("Error while getting bulk data")
             raise ConnectionError("Failed to retrieve bulk data from Bloomberg") from e
 
@@ -459,6 +537,7 @@ class BloombergApi(object):
             # Process received events
             self._consume_bounded_events(_consume_historical_event, "Historical data request")
         except Exception as e:
+            self._mark_invalidated()
             logger.exception("Error while getting historical data")
             raise ConnectionError("Failed to retrieve historical data from Bloomberg") from e
 
@@ -665,6 +744,7 @@ class BloombergApi(object):
                 response["ID"] = last_result["idColumn"].get("values", [])
             return response
         except Exception as e:
+            self._mark_invalidated()
             logger.exception("Error while executing BQL query")
             raise ConnectionError("Failed to execute BQL query") from e
 
@@ -850,6 +930,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_historical_data(members_list, fields, start_date, end_date, **kwargs)
         return data
 
@@ -864,6 +945,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_field_data(members_list, flds, **kwargs)
         return data
 
@@ -881,6 +963,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_bulk_data(members_list, flds, **kwargs)
         return data
 

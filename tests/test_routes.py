@@ -1,13 +1,30 @@
+import threading
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, ClassVar
 
 import app as app_module
 import pytest
 from flask.testing import FlaskClient
+from session_pool import SessionPool
 
 
 class FakeApiBB:
     """Canned ApiBB: each method returns a marker naming the method called."""
+
+    instances: ClassVar[list["FakeApiBB"]] = []
+
+    def __init__(self) -> None:
+        self.invalidated = False
+        self.closed = False
+        self.start_calls = 0
+        FakeApiBB.instances.append(self)
+
+    def start(self) -> None:
+        self.start_calls += 1
+
+    def close(self) -> bool:
+        self.closed = True
+        return True
 
     def field_search(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return {"method": "field_search"}
@@ -57,12 +74,27 @@ class FakeReportGenerator:
         return {"method": "generate_stock_info_report"}
 
 
+def _install_test_pool(monkeypatch: pytest.MonkeyPatch, size: int = 2) -> SessionPool:
+    FakeApiBB.instances = []
+
+    def factory() -> Any:
+        api = getattr(app_module, "ApiBB")()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=size, wait_seconds=0.2)
+    monkeypatch.setattr(app_module, "session_pool", pool)
+    return pool
+
+
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[FlaskClient]:
     monkeypatch.setattr(app_module, "ApiBB", FakeApiBB)
     monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    pool = _install_test_pool(monkeypatch)
     with app_module.app.test_client() as test_client:
         yield test_client
+    pool.shutdown()
 
 
 ROUTE_CASES: list[tuple[str, str]] = [
@@ -83,8 +115,8 @@ ROUTE_CASES: list[tuple[str, str]] = [
     ),
     ("/getIndexField?indices=VNINDEX&fields=PX_LAST", "get_field_data_by_index"),
     ("/getIndexBulk?indices=VNINDEX&fields=PX_LAST", "get_bulk_data_by_index"),
-    ("/getIndexBar?indices=VNINDEX&eventTypes=TRADE", "get_bar_data_by_index"),
-    ("/getIndexTick?indices=VNINDEX&eventTypes=TRADE", "get_tick_data_by_index"),
+    ("/getIndexBar?indices=VNINDEX&eventTypes=TRADE", "get_bar_data"),
+    ("/getIndexTick?indices=VNINDEX&eventTypes=TRADE", "get_tick_data"),
     ("/ACB/vwap?start_time=09:00:00", "get_field_data"),
     ("/getInfo", "generate_stock_info_report"),
     ("/getBQL?expression=PX_LAST", "get_bql_data"),
@@ -128,6 +160,7 @@ def _counting_client(monkeypatch: pytest.MonkeyPatch) -> FlaskClient:
     CountingApiBB.calls = []
     CountingApiBB.last_kwargs = {}
     monkeypatch.setattr(app_module, "ApiBB", CountingApiBB)
+    _install_test_pool(monkeypatch)
     return app_module.app.test_client()
 
 
@@ -324,3 +357,251 @@ def test_route_connection_error_is_returned_as_json_string(
 
     assert response.status_code == 200
     assert response.get_json() == "Field search timed out waiting for Bloomberg response"
+
+
+def test_sync_route_reuses_one_pooled_instance_across_repeated_calls(
+    client: FlaskClient,
+) -> None:
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+    assert len(FakeApiBB.instances) == 1
+    assert FakeApiBB.instances[0].start_calls == 1
+
+
+def test_sync_route_validation_failure_creates_no_pooled_session(
+    client: FlaskClient,
+) -> None:
+    response = client.get("/getField?fields=PX_LAST")
+    assert response.status_code == 400
+    assert FakeApiBB.instances == []
+
+
+def test_sync_route_checkout_exhaustion_uses_connection_error_response(
+    client: FlaskClient,
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    lease = pool.acquire()
+    second = pool.acquire()
+    try:
+        response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+        assert response.status_code == 200
+        assert "pool exhausted" in str(response.get_json())
+        assert len(FakeApiBB.instances) == 2
+    finally:
+        lease.release()
+        second.release()
+
+
+def test_sync_route_releases_lease_after_work_exception(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FlakyApiBB(FakeApiBB):
+        calls = 0
+
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            type(self).calls += 1
+            if type(self).calls == 1:
+                raise ConnectionError("boom")
+            return {"method": "get_field_data"}
+
+    FlakyApiBB.calls = 0
+    monkeypatch.setattr(app_module, "ApiBB", FlakyApiBB)
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").get_json() == "boom"
+    pool: SessionPool = app_module.session_pool
+    assert pool.idle_count == 1
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+    assert FlakyApiBB.calls == 2
+
+
+def test_sync_route_releases_lease_after_serialization_failure(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnserializableApiBB(FakeApiBB):
+        calls = 0
+
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            type(self).calls += 1
+            if type(self).calls == 1:
+                return {"bad": object()}
+            return {"method": "get_field_data"}
+
+    UnserializableApiBB.calls = 0
+    monkeypatch.setattr(app_module, "ApiBB", UnserializableApiBB)
+    response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 500
+    pool: SessionPool = app_module.session_pool
+    assert pool.idle_count == 1
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+
+
+def test_direct_intraday_route_bypasses_pool_and_closes_wrapper(
+    client: FlaskClient,
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    response = client.get("/getBar?tickers=ACB&eventTypes=TRADE")
+    assert response.status_code == 200
+    assert pool.slots_used == 0
+    assert len(FakeApiBB.instances) == 1
+    assert FakeApiBB.instances[0].closed is True
+
+
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        ("/getIndexBar?indices=VNINDEX&eventTypes=TRADE", "get_bar_data"),
+        ("/getIndexTick?indices=VNINDEX&eventTypes=TRADE", "get_tick_data"),
+    ],
+)
+def test_index_intraday_releases_lookup_lease_before_blocked_fanout(
+    monkeypatch: pytest.MonkeyPatch, path: str, method: str
+) -> None:
+    started = threading.Event()
+    allow_finish = threading.Event()
+
+    class BlockingApiBB(FakeApiBB):
+        async def get_bar_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            started.set()
+            allow_finish.wait(timeout=5)
+            return {"method": "get_bar_data"}
+
+        async def get_tick_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            started.set()
+            allow_finish.wait(timeout=5)
+            return {"method": "get_tick_data"}
+
+    monkeypatch.setattr(app_module, "ApiBB", BlockingApiBB)
+    monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    pool = _install_test_pool(monkeypatch, size=1)
+    result: dict[str, Any] = {}
+
+    def run_request() -> None:
+        with app_module.app.test_client() as test_client:
+            response = test_client.get(path)
+            result["status"] = response.status_code
+            result["json"] = response.get_json()
+
+    thread = threading.Thread(target=run_request)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        with pool.acquire() as api:
+            assert api is FakeApiBB.instances[0]
+    finally:
+        allow_finish.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result == {"status": 200, "json": {"method": method}}
+    pool.shutdown()
+
+
+def test_pooled_route_after_pool_shutdown_returns_connection_error(
+    client: FlaskClient,
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    pool.shutdown()
+    response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 200
+    assert "shut down" in str(response.get_json())
+    assert FakeApiBB.instances == []
+
+
+def test_poisoned_session_never_reused_by_later_route_call(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class PoisonApiBB(FakeApiBB):
+        def get_field_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.invalidated = True
+            return {"method": "get_field_data"}
+
+    monkeypatch.setattr(app_module, "ApiBB", PoisonApiBB)
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+    assert len(FakeApiBB.instances) == 1
+    assert FakeApiBB.instances[0].closed is True
+    assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+    assert len(FakeApiBB.instances) == 2
+    assert FakeApiBB.instances[1] is not FakeApiBB.instances[0]
+    assert FakeApiBB.instances[1].closed is True
+
+
+def test_repeated_mixed_route_traffic_respects_pool_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    class MixedApiBB(FakeApiBB):
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def _tracked(self, name: str) -> dict[str, Any]:
+            with type(self).lock:
+                type(self).active += 1
+                type(self).peak = max(type(self).peak, type(self).active)
+            try:
+                time.sleep(0.02)
+                return {"method": name}
+            finally:
+                with type(self).lock:
+                    type(self).active -= 1
+
+        def get_field_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._tracked("get_field_data")
+
+        def get_bulk_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._tracked("get_bulk_data")
+
+        def field_search(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._tracked("field_search")
+
+    MixedApiBB.active = 0
+    MixedApiBB.peak = 0
+    monkeypatch.setattr(app_module, "ApiBB", MixedApiBB)
+    monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    pool = _install_test_pool(monkeypatch, size=2)
+    paths = [
+        "/getField?tickers=ACB&fields=PX_LAST",
+        "/getBulk?tickers=ACB&fields=PX_LAST",
+        "/getFieldSearch?search=volume",
+    ]
+    errors: list[BaseException] = []
+
+    def hit(path: str) -> None:
+        try:
+            with app_module.app.test_client() as thread_client:
+                for _ in range(3):
+                    response = thread_client.get(path)
+                    if response.status_code != 200:
+                        errors.append(AssertionError(f"{path} -> {response.status_code}"))
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=hit, args=(paths[i % len(paths)],)) for i in range(9)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert errors == []
+    assert MixedApiBB.peak <= 2
+    assert len(FakeApiBB.instances) <= 2
+    assert pool.slots_used <= 2
+    pool.shutdown()
+
+
+def test_production_main_shuts_down_pool_on_normal_termination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_serve(*args: Any, **kwargs: Any) -> None:
+        calls.append("serve")
+
+    class FakePool:
+        def shutdown(self) -> None:
+            calls.append("shutdown")
+
+    monkeypatch.setattr(app_module, "serve", fake_serve)
+    monkeypatch.setattr(app_module, "session_pool", FakePool())
+    monkeypatch.setattr(app_module, "env", "production")
+    app_module.main()
+    assert calls == ["serve", "shutdown"]

@@ -532,6 +532,229 @@ def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
     assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == ["after"]
 
 
+def _abnormal_tracker() -> tuple[list[bool], Callable[[], None]]:
+    calls: list[bool] = []
+    return calls, lambda: calls.append(True)
+
+
+def test_rec_events_clean_response_does_not_call_on_abnormal() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="ok")])]
+    )
+    assert list(
+        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
+    ) == ["ok"]
+    assert calls == []
+
+
+def test_rec_events_timeout_calls_on_abnormal_and_preserves_partial() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+    ]
+    session = ScriptedSession(events)
+    assert list(
+        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
+    ) == ["partial"]
+    assert calls == [True]
+
+
+def test_rec_events_parse_failure_calls_on_abnormal_and_reraises() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+
+    def bad_payloads(msg: ScriptedMessage) -> Iterator[Any]:
+        raise RuntimeError("parse boom")
+        yield  # pragma: no cover
+
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="x")])]
+    )
+    with pytest.raises(RuntimeError, match="parse boom"):
+        list(rec_events(cast(blpapi.Session, session), func=bad_payloads, on_abnormal=on_abnormal))
+    assert calls == [True]
+
+
+def test_rec_events_session_terminated_calls_on_abnormal() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
+        ]
+    )
+    assert list(
+        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
+    ) == ["after"]
+    assert calls == [True]
+
+
+def _distinct_factory(
+    monkeypatch: pytest.MonkeyPatch, sessions: list[ScriptedSession]
+) -> list[ScriptedSession]:
+    created: list[ScriptedSession] = []
+    remaining = iter(sessions)
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = next(remaining)
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    return created
+
+
+def test_field_data_timeout_preserves_partial_then_fresh_session_only_own_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "PX_LAST": 10.5}
+    ]
+    assert api.invalidated is True
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_bulk_data_timeout_marks_invalidated_and_next_call_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    partial = api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"])
+    assert partial == [{"ticker": "ACB VN Equity", "field": "PX_LAST", "value": 10.5}]
+    assert api.invalidated is True
+    assert api.get_bulk_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "field": "PX_LAST", "value": 42}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_field_data_interrupted_parse_marks_invalidated_and_next_call_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_security = el(
+        "securityData",
+        children=[
+            el(
+                "entry",
+                children=[
+                    el("security", value_error=True),
+                    el("fieldData", children=[el("PX_LAST", 10.5)]),
+                ],
+            )
+        ],
+    )
+    first = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage([bad_security])])]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    with pytest.raises(ConnectionError, match="Failed to retrieve field data"):
+        api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    assert api.invalidated is True
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+
+
+def test_index_field_chained_request_after_lookup_timeout_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[
+            el("item", children=[el("Member Ticker and Exchange Code", "AAA")]),
+        ],
+        is_array=True,
+    )
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("VNINDEX INDEX", [member_field])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("AAA Equity", [el("PX_LAST", 7)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"]) == [
+        {"ticker": "AAA Equity", "PX_LAST": 7.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
 # --- blp1 field_search --------------------------------------------------------
 
 
@@ -737,6 +960,7 @@ def test_field_search_request_failure_returns_collected_rows(
     api = _make_api(monkeypatch, session)
     assert api.field_search("volume") == [_field_search_row("PX_LAST")]
     assert session.stop_calls == 0
+    assert api.invalidated is True
 
 
 # --- process.process_ref / elemValue / failure classification -----------------
@@ -1222,38 +1446,87 @@ def test_blp1_start_raising_raises_connection_error(
     assert api._started is False
 
 
-def test_blp1_start_del_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_blp1_close_after_start_stops_once_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = ScriptedSession(start_result=True)
     api = _make_api(monkeypatch, session)
     api.start()
     assert session.stop_calls == 0
-    del api
-    gc.collect()
+    assert api.close() is True
+    assert api.close() is True
     assert session.stop_calls == 1
+    assert api._started is False
 
 
-def test_blp1_del_without_start_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Prod __del__ is unconditional: a never-started instance still stops
-    # its session on destruction.
+def test_blp1_close_without_start_stops_once(monkeypatch: pytest.MonkeyPatch) -> None:
     session = ScriptedSession(start_result=True)
     api = _make_api(monkeypatch, session)
     assert session.start_calls == 0
+    assert api.close() is True
+    assert api.close() is True
+    assert session.stop_calls == 1
+
+
+def test_blp1_close_partial_construction_does_not_raise() -> None:
+    api = object.__new__(blp1_module.BloombergApi)
+    assert api.close() is True
+    api.__del__()
+
+
+def test_blp1_close_stop_failure_logged_without_raising(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(start_result=True, stop_error=RuntimeError("stop boom"))
+    api = _make_api(monkeypatch, session)
+    api.start()
+    with caplog.at_level(logging.ERROR, logger=blp1_module.logger.name):
+        assert api.close() is False
+    assert api.close() is False
+    assert session.stop_calls == 1
+    assert api._started is False
+    records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[0] is RuntimeError
+
+
+def test_blp1_finalizer_after_close_does_not_stop_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=True)
+    api = _make_api(monkeypatch, session)
+    api.start()
+    assert api.close() is True
     del api
     gc.collect()
     assert session.stop_calls == 1
 
 
-def test_blp1_del_failed_init_raises_attribute_error() -> None:
-    # Prod __del__ assumes self.session exists; an instance that never ran
-    # __init__ raises AttributeError from __del__ (CPython would ignore and
-    # merely report it during GC). Call __del__ directly to expose it, then
-    # give the instance a session so real GC cleanup stays silent.
-    api = object.__new__(blp1_module.BloombergApi)
-    with pytest.raises(AttributeError, match="object has no attribute 'session'"):
-        api.__del__()
-    api.session = cast(blpapi.Session, ScriptedSession())
-    del api
-    gc.collect()
+def test_blp1_start_after_timeout_uses_fresh_native_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession([ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)])
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")])]
+    )
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.ApiBB()
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.field_search("volume") == [_field_search_row("VOLUME")]
+    assert created == [first, second]
+    assert second.start_calls == 1
+    assert first.start_calls == 1
 
 
 # --- blp1 historical data -------------------------------------------------------

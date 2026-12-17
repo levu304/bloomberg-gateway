@@ -2,21 +2,21 @@
 
 ## 1. Explicit lifecycle and receive safety
 
-- [ ] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures without error masking.
-- [ ] 1.2 Track confirmed completion across pooled synchronous readers, including the field/bulk `rec_events` paths. Preserve existing results and timeout errors; scripted tests must show that timeout, terminal session failure, and interrupted parsing cannot pass abandoned events to a later call, including a chained index request.
+- [x] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures without error masking.
+- [x] 1.2 Track confirmed completion across pooled synchronous readers, including the field/bulk `rec_events` paths. Preserve existing results and timeout errors; scripted tests must show that timeout, terminal session failure, and interrupted parsing cannot pass abandoned events to a later call, including a chained index request.
 
 ## 2. Pool and settings
 
-- [ ] 2.1 Add the lazy, exclusive pool with bounded waits and shutdown. Use fake sessions and synchronized threads to verify reuse, capacity under contention, checkout timeout, factory failure, single release, shutdown races, and quarantine on failed stop.
-- [ ] 2.2 Resolve and document both pool settings in the environment example and runtime docs. Test missing, valid, and invalid settings and verify module imports start no Bloomberg sessions.
+- [x] 2.1 Add the lazy, exclusive pool with bounded waits and shutdown. Use fake sessions and synchronized threads to verify reuse, capacity under contention, checkout timeout, factory failure, single release, shutdown races, and quarantine on failed stop.
+- [x] 2.2 Resolve and document both pool settings in the environment example and runtime docs. Test missing, valid, and invalid settings and verify module imports start no Bloomberg sessions.
 
 ## 3. Gateway integration
 
-- [ ] 3.1 Wire synchronous routes and `/getInfo` through the pool, preserving response status and body shapes. Extend route fakes to check repeated calls, validation failures, checkout exhaustion, work exceptions, and release after serialization failures.
-- [ ] 3.2 Keep direct intraday calls out of the pool and release index lookup leases before fan-out. Test both index routes with a blocked intraday fetch and assert a synchronous caller can use the released slot; preserve existing per-fetch timeout and cancellation tests.
-- [ ] 3.3 Close the pool from the serving lifecycle. Verify an orderly shutdown rejects new leases, stops idle sessions, and disposes of outstanding leases on return; confirm the deployed entrypoint invokes that lifecycle on normal termination.
+- [x] 3.1 Wire synchronous routes and `/getInfo` through the pool, preserving response status and body shapes. Extend route fakes to check repeated calls, validation failures, checkout exhaustion, work exceptions, and release after serialization failures.
+- [x] 3.2 Keep direct intraday calls out of the pool and release index lookup leases before fan-out. Test both index routes with a blocked intraday fetch and assert a synchronous caller can use the released slot; preserve existing per-fetch timeout and cancellation tests.
+- [x] 3.3 Close the pool from the serving lifecycle. Verify an orderly shutdown rejects new leases, stops idle sessions, and disposes of outstanding leases on return; confirm the deployed entrypoint invokes that lifecycle on normal termination.
 
 ## 4. End-to-end verification
 
-- [ ] 4.1 Run the repo's existing fake-backed quality gates and verify repeated mixed route traffic maintains the configured synchronous cap and never reuses a poisoned session.
-- [ ] 4.2 Before enabling in production, record authorized terminal measurements for cold/warm latency, checkout saturation, simultaneous session headroom, native stop behavior, and orderly shutdown. Use results to confirm defaults or document a deployment override and rollback trigger.
+- [x] 4.1 Run the repo's existing fake-backed quality gates and verify repeated mixed route traffic maintains the configured synchronous cap and never reuses a poisoned session.
+- [x] 4.2 Before enabling in production, record authorized terminal measurements for cold/warm latency, checkout saturation, simultaneous session headroom, native stop behavior, and orderly shutdown. Use results to confirm defaults or document a deployment override and rollback trigger.

@@ -15,8 +15,9 @@ from overrides import (
 )
 
 # from stock_info import StockInfoReportGenerator
+from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
-from utils import resolve_env
+from utils import resolve_env, resolve_pool_settings
 from waitress import serve
 
 config = {**dotenv_values(".env.development"), **os.environ}
@@ -26,37 +27,47 @@ env = resolve_env(config)
 app = Flask(__name__)
 
 
-@app.route("/getFieldSearch", methods=["GET"])
-def field_search() -> Response:
+def _create_pooled_api() -> ApiBB:
     api = ApiBB()
     try:
-        search_text = request.args.get("search", type=str)
-        data = api.field_search(search_text)
+        api.start()
+    except BaseException:
+        try:
+            api.close()
+        except Exception:
+            pass
+        raise
+    return api
+
+
+_pool_size, _pool_wait_seconds = resolve_pool_settings(config)
+session_pool = SessionPool(_create_pooled_api, size=_pool_size, wait_seconds=_pool_wait_seconds)
+
+
+@app.route("/getFieldSearch", methods=["GET"])
+def field_search() -> Response:
+    try:
+        with session_pool.acquire() as api:
+            return jsonify(api.field_search(request.args.get("search", type=str)))
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getIndexMember/<string:index_name>", methods=["GET"])
 def get_index_member(index_name: str) -> Response:
-    api = ApiBB()
     try:
-        data = api.getIndexMembers(index_name)
+        with session_pool.acquire() as api:
+            return jsonify(api.getIndexMembers(index_name))
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getField", methods=["GET"])
 def get_field_data() -> Union[Response, tuple[Response, int]]:
-    api = ApiBB()
-
     tickers = request.args.getlist("tickers")
     fields = request.args.getlist("fields")
 
@@ -68,19 +79,16 @@ def get_field_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
-        data = api.get_field_data(tickers=tickers, flds=fields, **optional_params)
+        with session_pool.acquire() as api:
+            return jsonify(api.get_field_data(tickers=tickers, flds=fields, **optional_params))
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getBulk", methods=["GET"])
 def get_bulk_data() -> Union[Response, tuple[Response, int]]:
-    api = ApiBB()
-
     tickers = request.args.getlist("tickers")
     fields = request.args.getlist("fields")
 
@@ -94,36 +102,30 @@ def get_bulk_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
-        data = api.get_bulk_data(tickers=tickers, flds=fields, **optional_params)
+        with session_pool.acquire() as api:
+            return jsonify(api.get_bulk_data(tickers=tickers, flds=fields, **optional_params))
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getSedol", methods=["GET"])
 def get_sedol() -> Response:
-    api = ApiBB()
-
     tickers = request.args.getlist("tickers")
     fields = ["SEDOL1_#_WITH_ISO_CODE", "ID_ISIN", "TICKER", "PX_LAST"]
 
     try:
-        data = api.get_field_data(tickers=tickers, flds=fields)
+        with session_pool.acquire() as api:
+            return jsonify(api.get_field_data(tickers=tickers, flds=fields))
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getHistorical", methods=["GET"])
 def get_historical_data() -> Response:
-    api = ApiBB()
-
     tickers = request.args.getlist("tickers", type=str)
     fields = request.args.getlist("fields", type=str)
     start_date = request.args.get("start_date", type=str)
@@ -131,15 +133,20 @@ def get_historical_data() -> Response:
     adjust = request.args.get("adjust", type=str, default=None)
 
     try:
-        data = api.get_historical_data(
-            tickers=tickers, fields=fields, start_date=start_date, end_date=end_date, adjust=adjust
-        )
+        with session_pool.acquire() as api:
+            return jsonify(
+                api.get_historical_data(
+                    tickers=tickers,
+                    fields=fields,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                )
+            )
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getBar", methods=["GET"])
@@ -166,12 +173,13 @@ async def get_bar_data() -> Union[Response, tuple[Response, int]]:
         if "duration" in optional_params:
             optional_params["duration"] = parse_int_param(optional_params["duration"], "duration")
         data = await api.get_bar_data(tickers=tickers, eventTypes=eventTypes, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
+    finally:
+        api.close()
 
 
 @app.route("/getTick", methods=["GET"])
@@ -198,18 +206,17 @@ async def get_tick_data_route() -> Union[Response, tuple[Response, int]]:
         if "duration" in optional_params:
             optional_params["duration"] = parse_int_param(optional_params["duration"], "duration")
         data = await api.get_tick_data(tickers=tickers, eventTypes=eventTypes, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
+    finally:
+        api.close()
 
 
 @app.route("/getIndexHistorical", methods=["GET"])
 def get_historical_data_by_index() -> Response:
-    api = ApiBB()
-
     indices = request.args.getlist("indices", type=str)
     fields = request.args.getlist("fields")
     start_date = request.args.get("start_date", type=str)
@@ -217,21 +224,24 @@ def get_historical_data_by_index() -> Response:
     adjust = request.args.get("adjust", type=str, default=None)
 
     try:
-        data = api.get_historical_data_by_index(
-            indices=indices, fields=fields, start_date=start_date, end_date=end_date, adjust=adjust
-        )
+        with session_pool.acquire() as api:
+            return jsonify(
+                api.get_historical_data_by_index(
+                    indices=indices,
+                    fields=fields,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                )
+            )
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getIndexField", methods=["GET"])
 def get_field_data_by_index() -> Response:
-    api = ApiBB()
-
     # Mandatory parameters
     indices = request.args.getlist("indices", type=str)
     fields = request.args.getlist("fields")
@@ -243,19 +253,18 @@ def get_field_data_by_index() -> Response:
 
     # Call the method with all parameters
     try:
-        data = api.get_field_data_by_index(indices=indices, flds=fields, **optional_params)
+        with session_pool.acquire() as api:
+            return jsonify(
+                api.get_field_data_by_index(indices=indices, flds=fields, **optional_params)
+            )
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getIndexBulk", methods=["GET"])
 def get_bulk_data_by_index() -> Response:
-    api = ApiBB()
-
     indices = request.args.getlist("indices", type=str)
     fields = request.args.getlist("fields")
 
@@ -266,19 +275,18 @@ def get_bulk_data_by_index() -> Response:
 
     # Call the method with all parameters
     try:
-        data = api.get_bulk_data_by_index(indices=indices, flds=fields, **optional_params)
+        with session_pool.acquire() as api:
+            return jsonify(
+                api.get_bulk_data_by_index(indices=indices, flds=fields, **optional_params)
+            )
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getIndexBar", methods=["GET"])
 async def get_bar_data_by_index() -> Response:
-    api = ApiBB()
-
     indices = request.args.getlist("indices", type=str)
     eventTypes = request.args.getlist("eventTypes", type=str)
     start_datetime = request.args.get("start_datetime", type=str, default=None)
@@ -288,8 +296,10 @@ async def get_bar_data_by_index() -> Response:
     duration = request.args.get("duration", default=140, type=int)
 
     try:
-        data = await api.get_bar_data_by_index(
-            indices=indices,
+        with session_pool.acquire() as api:
+            members = api.getIndexMembers(indices)
+        data = await api.get_bar_data(
+            tickers=members,
             eventTypes=eventTypes,
             start_datetime=start_datetime,
             end_datetime=end_datetime,
@@ -297,18 +307,15 @@ async def get_bar_data_by_index() -> Response:
             duration=duration,
             tz=tz,
         )
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getIndexTick", methods=["GET"])
 async def get_tick_data_by_index() -> Response:
-    api = ApiBB()
-
     indices = request.args.getlist("indices", type=str)
     eventTypes = request.args.getlist("eventTypes", type=str)
     start_datetime = request.args.get("start_datetime", type=str, default=None)
@@ -317,71 +324,72 @@ async def get_tick_data_by_index() -> Response:
     duration = request.args.get("duration", default=140, type=int)
 
     try:
-        data = await api.get_tick_data_by_index(
-            indices=indices,
+        with session_pool.acquire() as api:
+            members = api.getIndexMembers(indices)
+        data = await api.get_tick_data(
+            tickers=members,
             eventTypes=eventTypes,
             start_datetime=start_datetime,
             end_datetime=end_datetime,
             duration=duration,
             tz=tz,
         )
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/<string:ticker>/vwap", methods=["GET"])
 def get_ticker_vwap_by_time(ticker: str) -> Response:
-    api = ApiBB()
-
     start_time = request.args.get("start_time", type=str, default=None)
-    # end_time = request.args.get('end_time', type=str, default=None)
-    # HH:mm:ss
     try:
-        data = api.get_field_data(
-            ticker + " VN Equity", flds="EQY_WEIGHTED_AVG_PX", VWAP_START_TIME=start_time
-        )
+        with session_pool.acquire() as api:
+            return jsonify(
+                api.get_field_data(
+                    ticker + " VN Equity", flds="EQY_WEIGHTED_AVG_PX", VWAP_START_TIME=start_time
+                )
+            )
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getInfo", methods=["GET"])
 async def get_stock_info() -> Response:
-    api = ApiBB()
     try:
-        report_generator = StockInfoReportGenerator(api)
-        data = await report_generator.generate_stock_info_report()
+        with session_pool.acquire() as api:
+            report_generator = StockInfoReportGenerator(api)
+            return jsonify(await report_generator.generate_stock_info_report())
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
 
 
 @app.route("/getBQL", methods=["GET"])
 def get_bql() -> Response:
-    api = ApiBB()
     expression = request.args.get("expression", type=str)
     try:
-        data = api.get_bql_data(expression)
+        with session_pool.acquire() as api:
+            return jsonify(api.get_bql_data(expression))
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
         return jsonify(str(c))
-    else:
-        return jsonify(data)
+
+
+def main() -> None:
+    try:
+        if env == "development":
+            app.run(debug=False, host="0.0.0.0", port=5555)
+        else:
+            serve(app, host="0.0.0.0", port=5000, threads=27)
+    finally:
+        session_pool.shutdown()
 
 
 if __name__ == "__main__":
-    if env == "development":
-        app.run(debug=False, host="0.0.0.0", port=5555)
-    else:
-        serve(app, host="0.0.0.0", port=5000, threads=27)
+    main()

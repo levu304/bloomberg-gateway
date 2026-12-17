@@ -75,6 +75,20 @@ Field and bulk readers SHALL end iteration on the 21st consecutive non-timeout e
 - **WHEN** a partial response yields rows after 20 counted events without progress
 - **THEN** the reader continues and allows 20 more counted events without progress before the next counted event ends iteration
 
+### Requirement: Empty field search partial responses count as non-progress
+
+Field search SHALL count partial responses that add no rows as non-progress and SHALL reset its non-progress counter only when a partial response adds rows, including field-error rows. Timeout events SHALL retain their independent limit without resetting the non-progress counter. Field search SHALL stop polling and use its existing connection-error path on the 21st counted event.
+
+#### Scenario: Empty partial responses stall field search
+- **GIVEN** field search holds a lease in a one-slot pool
+- **WHEN** 21 consecutive partial responses add no rows
+- **THEN** field search invalidates the session and returns the existing connection error without another poll
+- **AND** after confirmed stop, a later checkout can create a fresh session
+
+#### Scenario: Field search rows reset the counter
+- **WHEN** a partial response adds a row after 20 counted events
+- **THEN** field search continues for 20 more counted events and aborts on the next counted event unless another partial response adds rows or a final response arrives
+
 ### Requirement: Terminal session events end synchronous reads immediately
 Field search, historical, and BQL readers SHALL invalidate the session and exit through their existing connection-error paths upon observing `SESSION_TERMINATED` or `SESSION_STARTUP_FAILURE` before the final response. They SHALL NOT poll for another event following either message.
 
@@ -154,6 +168,11 @@ The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessi
 #### Scenario: Stop cannot be confirmed
 - **WHEN** stopping a discarded session raises or returns false
 - **THEN** the session never returns to circulation and its slot is not reused for a replacement
+
+#### Scenario: Cleanup confirms stop after a pooled receive abort fails to stop
+- **GIVEN** a pooled field search, historical, or BQL receive aborts and attempts to stop its native session
+- **WHEN** that stop returns false or raises, but a later stop during lease cleanup succeeds
+- **THEN** the original connection error is preserved and the slot stays quarantined until process restart
 
 #### Scenario: Partial construction
 - **WHEN** wrapper construction fails before a session is assigned

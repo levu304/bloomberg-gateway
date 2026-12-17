@@ -61,3 +61,11 @@
 - [x] 11.1 Add a one-slot pool regression for each refresh stop failure: `False` and exception. Configure a later cleanup stop to succeed if attempted. Verify the refresh error survives, no replacement is created, the slot stays quarantined after release, and checkout reports exhaustion.
 - [x] 11.2 Carry the failed refresh stop outcome into pool release so later cleanup success cannot restore capacity. Preserve standalone retry behavior and keep native cleanup outside the pool lock.
 - [x] 11.3 Run the new regression cases, existing standalone refresh tests, and the fake-backed suite. Record results before requesting review.
+
+## 12. PR #73 review follow-ups
+
+- [x] 12.1 Add one-slot field search regressions for 21 empty partials and for a row-producing partial after 20 non-progress events. Assert no poll after the abort, the existing connection error, and fresh checkout after confirmed stop.
+- [x] 12.2 Update field search to count empty partials as non-progress, reset on added rows, and retain the independent timeout limit.
+- [x] 12.3 Add one-slot receive-abort regressions for field search and the shared historical/BQL reader. Cover `False` and exception on the first stop followed by successful cleanup. Assert the original error, quarantine, checkout exhaustion, and no replacement.
+- [x] 12.4 Retain the unconfirmed receive-abort stop outcome through lease release. Use the existing quarantine mechanism, preserve standalone stop retries, and keep native cleanup outside the pool lock.
+- [x] 12.5 Run the new regression cases, existing refresh and shutdown tests, and the fake-backed suite. Record results before requesting review.

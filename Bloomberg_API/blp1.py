@@ -32,6 +32,7 @@ class BloombergApi(object):
         self._closed = False
         self._close_ok = True
         self._refresh_stop_unconfirmed = False
+        self._abort_stop_unconfirmed = False
         self._create_session()
 
     def _create_session(self) -> None:
@@ -44,6 +45,7 @@ class BloombergApi(object):
         self._invalidated = False
         self._stopped = False
         self._refresh_stop_unconfirmed = False
+        self._abort_stop_unconfirmed = False
 
     @property
     def invalidated(self) -> bool:
@@ -87,7 +89,13 @@ class BloombergApi(object):
     def _invalidate_and_stop(self, cause: str) -> bool:
         """Mark reuse unsafe and stop; log stop failure, never raise."""
         self._mark_invalidated()
-        return self._stop_session(cause)
+        if not self._stop_session(cause):
+            # Retain until lease release: later cleanup confirming stop
+            # must not clear this outcome for a pooled wrapper. Standalone
+            # start() still retries stop before creating a replacement.
+            self._abort_stop_unconfirmed = True
+            return False
+        return True
 
     def close(self) -> bool:
         """Stop session once. Return True when stop is confirmed or no session."""
@@ -290,8 +298,7 @@ class BloombergApi(object):
                         eventType == blpapi.Event.PARTIAL_RESPONSE
                         or eventType == blpapi.Event.RESPONSE
                     ):
-                        if eventType == blpapi.Event.PARTIAL_RESPONSE:
-                            non_progress_counts = 0
+                        rows_before = len(rows)
                         for msg in event:
                             fields = msg["fieldData"]
                             for field in fields:
@@ -318,6 +325,15 @@ class BloombergApi(object):
                                     print(f" ERROR: {fieldId} - {errorMsg}")
                                     row = {"fieldId": fieldId, "errorMsg": errorMsg}
                                     rows.append(row)
+                        if eventType == blpapi.Event.PARTIAL_RESPONSE:
+                            # Only a partial that added rows (incl. field-error
+                            # rows) resets; empty partials count as non-progress.
+                            if len(rows) > rows_before:
+                                non_progress_counts = 0
+                            else:
+                                non_progress_counts += 1
+                                if non_progress_counts > 20:
+                                    _raise_aborted()
                     else:
                         for msg in event:
                             if msg.messageType() in (

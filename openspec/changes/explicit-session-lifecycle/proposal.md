@@ -9,7 +9,8 @@ Gateway routes depend on garbage collection to stop synchronous Bloomberg sessio
 - Give the gateway explicit ownership of a bounded, per-process pool of synchronous sessions. Lease each session exclusively, reuse it only when safe, and stop discarded and shutdown sessions deterministically.
 - Replace issue #16's stop-after-each-request criterion with exclusive bounded reuse and deterministic disposal. Retain safe cleanup after failed construction and regression coverage for repeated route calls.
 - Preserve existing field and bulk results on incomplete responses, but invalidate the abandoned session before any subsequent request can use it.
-- Bound stalled field and bulk receives, and end field search, historical, and BQL receives promptly on terminal session events so they do not keep pool slots occupied.
+- Bound stalled field, bulk, and field search receives, including empty partial responses. End field search, historical, and BQL receives promptly on terminal session events.
+- Quarantine pooled slots after an unconfirmed receive-abort stop, even if lease cleanup later confirms stop.
 - Discard synchronous sessions after a failed service open without changing the current response. Release pooled route leases before JSON serialization.
 - Keep per-fetch intraday session ownership unchanged. Index intraday routes lease a synchronous session only for member lookup.
 - Keep stock report leases scoped to Bloomberg calls, and validate missing index arguments before checkout. Keep forwarded request options separate from internal receive controls.

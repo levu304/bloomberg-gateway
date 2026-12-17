@@ -1121,6 +1121,13 @@ def _field_search_row(field_id: str) -> dict[str, Any]:
     }
 
 
+def _empty_field_search_event() -> ScriptedEvent:
+    return ScriptedEvent(
+        blpapi.Event.PARTIAL_RESPONSE,
+        [ScriptedMessage(payload={"fieldData": []})],
+    )
+
+
 def test_field_search_only_timeouts_raise_connection_error_issue8(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1401,6 +1408,106 @@ def test_field_search_terminal_session_event_raises_without_poll_and_not_idle(
     with pool.acquire() as api:
         assert api.field_search("volume") == [_field_search_row("HIGH")]
     assert created == [first, second]
+    pool.shutdown()
+
+
+def test_field_search_empty_partials_abort_at_bound_pooled_fresh_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            *[_empty_field_search_event() for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+    # Aborted on the 21st empty partial; no poll for the queued RESPONSE.
+    assert first.next_event_timeouts == [500] * 21
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+def test_field_search_row_after_20_empty_partials_resets_then_aborts_pooled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            *[_empty_field_search_event() for _ in range(20)],
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            *[_empty_field_search_event() for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+    # 20 empty + row partial (reset) + 21 empty: abort, no poll afterwards.
+    assert first.next_event_timeouts == [500] * 42
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_field_search_abort_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ],
+        stop_error=stop_error,
+        stop_result=stop_result,
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500, 500]
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
     pool.shutdown()
 
 
@@ -2701,6 +2808,50 @@ def test_historical_terminal_session_event_raises_without_poll_and_not_idle(
         rows = api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
         assert rows == [{"ticker": "ACB VN Equity", "date": "2024-01-03", "PX_LAST": "10.5"}]
     assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_historical_abort_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(
+        [
+            _historical_events()[0],
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            _historical_response_event("2024-01-02"),
+        ],
+        stop_error=stop_error,
+        stop_result=stop_result,
+    )
+    second = ScriptedSession([_historical_response_event("2024-01-03")])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(
+            ConnectionError, match="Failed to retrieve historical data from Bloomberg"
+        ):
+            api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500, 500]
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
     pool.shutdown()
 
 

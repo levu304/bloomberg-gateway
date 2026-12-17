@@ -303,15 +303,20 @@ async def get_bar_data_by_index() -> Response:
     try:
         with session_pool.acquire() as api:
             members = api.getIndexMembers(indices)
-        data = await api.get_bar_data(
-            tickers=members,
-            eventTypes=eventTypes,
-            start_datetime=start_datetime,
-            end_datetime=end_datetime,
-            interval=interval,
-            duration=duration,
-            tz=tz,
-        )
+        # Fan-out must not use the released pooled wrapper.
+        transient = ApiBB()
+        try:
+            data = await transient.get_bar_data(
+                tickers=members,
+                eventTypes=eventTypes,
+                start_datetime=start_datetime,
+                end_datetime=end_datetime,
+                interval=interval,
+                duration=duration,
+                tz=tz,
+            )
+        finally:
+            transient.close()
         return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
@@ -331,14 +336,19 @@ async def get_tick_data_by_index() -> Response:
     try:
         with session_pool.acquire() as api:
             members = api.getIndexMembers(indices)
-        data = await api.get_tick_data(
-            tickers=members,
-            eventTypes=eventTypes,
-            start_datetime=start_datetime,
-            end_datetime=end_datetime,
-            duration=duration,
-            tz=tz,
-        )
+        # Fan-out must not use the released pooled wrapper.
+        transient = ApiBB()
+        try:
+            data = await transient.get_tick_data(
+                tickers=members,
+                eventTypes=eventTypes,
+                start_datetime=start_datetime,
+                end_datetime=end_datetime,
+                duration=duration,
+                tz=tz,
+            )
+        finally:
+            transient.close()
         return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))

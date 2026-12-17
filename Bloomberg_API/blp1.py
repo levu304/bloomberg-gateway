@@ -56,9 +56,15 @@ class BloombergApi(object):
             self._started = False
             return True
         try:
-            session.stop()
+            stopped = session.stop()
         except Exception:
             logger.exception("Failed to stop Bloomberg session on %s", cause)
+            self._started = False
+            return False
+        if not stopped:
+            logger.error(
+                "Failed to stop Bloomberg session on %s: stop() returned %r", cause, stopped
+            )
             self._started = False
             return False
         self._stopped = True

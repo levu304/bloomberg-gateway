@@ -486,11 +486,19 @@ def test_index_intraday_releases_lookup_lease_before_blocked_fanout(
         assert started.wait(timeout=5)
         with pool.acquire() as api:
             assert api is FakeApiBB.instances[0]
+            api.invalidated = True
+        # Releasing the poisoned lookup lease closed the pooled wrapper;
+        # fan-out must run on a separate transient wrapper, still blocked.
+        assert FakeApiBB.instances[0].closed is True
+        assert len(FakeApiBB.instances) == 2
+        assert FakeApiBB.instances[1] is not FakeApiBB.instances[0]
+        assert FakeApiBB.instances[1].closed is False
     finally:
         allow_finish.set()
         thread.join(timeout=5)
     assert not thread.is_alive()
     assert result == {"status": 200, "json": {"method": method}}
+    assert FakeApiBB.instances[1].closed is True
     pool.shutdown()
 
 
@@ -514,6 +522,35 @@ def test_pooled_factory_failure_unconfirmed_stop_quarantines_slot(
     assert FakeApiBB.instances[0].closed is True
     assert pool.slots_used == 1
     assert pool.quarantined_count == 1
+
+
+def test_pooled_route_after_failed_start_confirmed_close_uses_fresh_session(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FlakyApiBB(FakeApiBB):
+        attempts: ClassVar[int] = 0
+
+        def start(self) -> None:
+            type(self).attempts += 1
+            if type(self).attempts == 1:
+                raise ConnectionError("Failed to start Bloomberg session")
+            super().start()
+
+    monkeypatch.setattr(app_module, "ApiBB", FlakyApiBB)
+    pool = SessionPool(app_module._create_pooled_api, size=1, wait_seconds=0.1)
+    monkeypatch.setattr(app_module, "session_pool", pool)
+    response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 200
+    assert "Failed to start" in str(response.get_json())
+    assert FakeApiBB.instances[0].closed is True
+    assert pool.slots_used == 0
+    assert pool.quarantined_count == 0
+    response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 200
+    assert response.get_json() == {"method": "get_field_data"}
+    assert len(FakeApiBB.instances) == 2
+    assert FakeApiBB.instances[1] is not FakeApiBB.instances[0]
+    pool.shutdown()
 
 
 def test_pooled_route_after_pool_shutdown_returns_connection_error(

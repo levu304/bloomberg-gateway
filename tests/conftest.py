@@ -120,8 +120,8 @@ class FakeSession:
     def startAsync(self) -> bool:
         return False
 
-    def stop(self) -> None:
-        pass
+    def stop(self) -> bool:
+        return True
 
     def openService(self, serviceName: str) -> bool:
         return False

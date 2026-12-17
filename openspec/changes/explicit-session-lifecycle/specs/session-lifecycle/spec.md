@@ -40,21 +40,25 @@ After an incomplete receive or a session failure that leaves reuse uncertain, th
 - **THEN** the next request does not use the invalidated session
 
 ### Requirement: Intraday work does not retain synchronous leases
-Direct tick and bar fetches SHALL NOT acquire a synchronous pool slot. Index tick and bar fetches SHALL release their synchronous lookup lease before starting intraday fan-out, which SHALL retain existing per-fetch session ownership.
+Direct tick and bar fetches SHALL NOT acquire a synchronous pool slot. Index tick and bar fetches SHALL release their synchronous lookup lease before starting intraday fan-out, which SHALL retain existing per-fetch session ownership. After the lookup lease ends, fan-out SHALL NOT call or read the released pooled wrapper; it SHALL use independently captured session configuration or a dedicated transient wrapper.
 
 #### Scenario: Index tick fetch waits for results
 - **WHEN** index membership lookup completes and per-ticker work is still running
 - **THEN** the synchronous lookup slot is available to other callers
 
+#### Scenario: Released lookup wrapper is not reused by fan-out
+- **WHEN** index membership lookup completes and intraday fan-out starts
+- **THEN** the pooled wrapper remains available for other checkouts and fan-out does not depend on that wrapper staying idle or healthy
+
 ### Requirement: Session cleanup has an explicit owner
-The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessions, and dispose of active sessions on return without interrupting their owners. Cleanup SHALL be idempotent and safe after partial construction. Cleanup failures SHALL be logged without replacing the original result or error.
+The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessions, and dispose of active sessions on return without interrupting their owners. Cleanup SHALL be idempotent and safe after partial construction. Cleanup failures SHALL be logged without replacing the original result or error. A native stop is confirmed only when it returns true without raising; an exception or false return is an unconfirmed stop.
 
 #### Scenario: Shutdown overlaps an active lease
 - **WHEN** shutdown starts with one idle session and one active lease
 - **THEN** the idle session stops, new checkout fails, and the active session stops when returned
 
 #### Scenario: Stop cannot be confirmed
-- **WHEN** stopping a discarded session raises or reports failure
+- **WHEN** stopping a discarded session raises or returns false
 - **THEN** the session never returns to circulation and its slot is not reused for a replacement
 
 #### Scenario: Partial construction
@@ -80,7 +84,7 @@ The gateway SHALL mark a session unusable when its native start raises or report
 When a session must be replaced after invalidation or stop, the gateway SHALL create the replacement only after the old native session's stop is confirmed. An unconfirmed stop SHALL leave the session unusable and quarantine its slot.
 
 #### Scenario: Refresh stop fails
-- **WHEN** an invalidated session's stop raises or reports failure during replacement
+- **WHEN** an invalidated session's stop raises or returns false during replacement
 - **THEN** no replacement session is created and the slot is quarantined
 
 #### Scenario: Confirmed refresh

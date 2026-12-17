@@ -29,6 +29,7 @@ from process import (
     rec_events,
 )
 from pytz import timezone as pytz_timezone
+from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 
 # --- Local scriptable fakes -------------------------------------------------
@@ -322,6 +323,7 @@ class ScriptedSession:
         send_error: Optional[BaseException] = None,
         try_error: Optional[BaseException] = None,
         stop_error: Optional[BaseException] = None,
+        stop_result: Union[bool, None] = True,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
         self.next_event_timeouts: list[Any] = []
@@ -332,6 +334,7 @@ class ScriptedSession:
         self._send_error = send_error
         self._try_error = try_error
         self._stop_error = stop_error
+        self._stop_result = stop_result
         self.sent_requests: list[Any] = []
         self.subscribe_calls: list[Any] = []
         self.unsubscribe_calls: list[Any] = []
@@ -365,12 +368,14 @@ class ScriptedSession:
             raise self._start_async_result
         return bool(self._start_async_result)
 
-    def stop(self) -> None:
+    def stop(self) -> Union[bool, None]:
         self.stop_calls += 1
         if self._stop_error is not None:
             raise self._stop_error
-        # Real session stop discards queued events for abandoned requests.
-        self.queue.clear()
+        if self._stop_result:
+            # Real session stop discards queued events for abandoned requests.
+            self.queue.clear()
+        return self._stop_result
 
     def openService(self, service_name: str) -> bool:
         self.open_service_calls.append(service_name)
@@ -432,8 +437,9 @@ class ScriptedAsyncSession:
             self.handler(event, self)
         return True
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.stop_calls += 1
+        return True
 
     def openServiceAsync(self, service_name: str, correlation_id: Any = None) -> None:
         self.open_service_async_calls.append((service_name, correlation_id))
@@ -1494,6 +1500,59 @@ def test_blp1_refresh_stop_failure_blocks_replacement(
     assert second.start_calls == 1
 
 
+def test_blp1_refresh_stop_false_blocks_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(start_result=True, stop_result=False)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    api.start()
+    api._mark_invalidated()
+    with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+        api.start()
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.invalidated is True
+    first._stop_result = True
+    api.start()
+    assert created == [first, second]
+    assert second.start_calls == 1
+
+
+@pytest.mark.parametrize("start_result", [False, RuntimeError("boom")])
+def test_blp1_failed_start_then_next_start_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch, start_result: Union[bool, BaseException]
+) -> None:
+    first = ScriptedSession(start_result=start_result)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+    api.start()
+    assert created == [first, second]
+    assert first.stop_calls == 1
+    assert second.start_calls == 1
+    assert api.invalidated is False
+    assert api._started is True
+
+
 def test_blp1_close_after_start_stops_once_and_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1537,6 +1596,45 @@ def test_blp1_close_stop_failure_logged_without_raising(
     assert len(records) == 1
     assert records[0].exc_info is not None
     assert records[0].exc_info[0] is RuntimeError
+
+
+def test_blp1_close_stop_false_is_not_confirmed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(start_result=True, stop_result=False)
+    api = _make_api(monkeypatch, session)
+    api.start()
+    with caplog.at_level(logging.ERROR, logger=blp1_module.logger.name):
+        assert api.close() is False
+    assert api.close() is False
+    assert session.stop_calls == 1
+    assert api._started is False
+    assert api.invalidated is True
+    records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+
+
+def test_pooled_native_stop_false_quarantines_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=True, stop_result=False)
+    monkeypatch.setattr(blpapi, "Session", _session_factory(session))
+
+    def factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        api._mark_invalidated()
+    assert session.stop_calls == 1
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    pool.shutdown()
 
 
 def test_blp1_finalizer_after_close_does_not_stop_again(

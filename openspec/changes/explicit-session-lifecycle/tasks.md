@@ -2,9 +2,9 @@
 
 ## 1. Explicit lifecycle and receive safety
 
-- [x] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures without error masking.
+- [x] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Treat a native stop that raises or returns `False` as a stop failure. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures (exception and `False` return) without error masking.
 - [x] 1.2 Track confirmed completion across pooled synchronous readers, including the field/bulk `rec_events` paths. Preserve existing results and timeout errors; scripted tests must show that timeout, terminal session failure, and interrupted parsing cannot pass abandoned events to a later call, including a chained index request.
-- [x] 1.3 Mark a session invalidated when native start raises or reports not started, and require a confirmed stop before creating a replacement after invalidation. Add scripted tests for pooled reuse after failed start and refresh stop failure.
+- [x] 1.3 Mark a session invalidated when native start raises or reports not started, and require a confirmed stop before creating a replacement after invalidation. Treat a native stop returning `False` as unconfirmed. Add scripted tests for pooled reuse after failed start and refresh stop failure caused by an exception or `False` return.
 
 ## 2. Pool and settings
 
@@ -15,10 +15,10 @@
 ## 3. Gateway integration
 
 - [x] 3.1 Wire synchronous routes and `/getInfo` through the pool, preserving response status and body shapes. Extend route fakes to check repeated calls, validation failures, checkout exhaustion, work exceptions, and release after serialization failures.
-- [x] 3.2 Keep direct intraday calls out of the pool and release index lookup leases before fan-out. Test both index routes with a blocked intraday fetch and assert a synchronous caller can use the released slot; preserve existing per-fetch timeout and cancellation tests.
+- [x] 3.2 Keep direct intraday calls out of the pool and release index lookup leases before fan-out. Capture independent session configuration inside the lookup lease or use a dedicated transient wrapper; do not call or read the released pooled wrapper during fan-out. Test both index routes with a blocked intraday fetch, assert a synchronous caller can use the released slot, and assert fan-out does not depend on the released wrapper remaining idle or healthy; preserve existing per-fetch timeout and cancellation tests.
 - [x] 3.3 Close the pool from the serving lifecycle. Verify an orderly shutdown rejects new leases, stops idle sessions, and disposes of outstanding leases on return; confirm the deployed entrypoint invokes that lifecycle on normal termination.
 
 ## 4. End-to-end verification
 
-- [x] 4.1 Run the repo's existing fake-backed quality gates and verify repeated mixed route traffic maintains the configured synchronous cap and never reuses a poisoned session.
+- [x] 4.1 Run the repo's existing fake-backed quality gates and verify repeated mixed route traffic maintains the configured synchronous cap, never reuses a poisoned session, and quarantines slots when a native stop returns `False`.
 - [x] 4.2 Before enabling in production, record authorized terminal measurements for cold/warm latency, checkout saturation, simultaneous session headroom, native stop behavior, and orderly shutdown. Use results to confirm defaults or document a deployment override and rollback trigger.

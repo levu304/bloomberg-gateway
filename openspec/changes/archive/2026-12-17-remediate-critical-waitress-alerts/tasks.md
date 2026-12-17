@@ -11,7 +11,7 @@
 
 - [x] 2.1 Run the quality gate locally: `uv run ruff check Bloomberg_API Handle_BB_API tests`, `uv run ruff format --check Bloomberg_API Handle_BB_API tests`, `uv run mypy Bloomberg_API Handle_BB_API tests`, `uv run pytest --cov` — all pass (CI additionally runs the matrix on Python 3.10 and 3.11)
 - [x] 2.2 Docker smoke test: build `Bloomberg_API/Dockerfile` and start the container with `ENV=production`; confirm the Waitress `serve()` process starts and stays up on port 5000
-- [ ] 2.3 Re-query open Dependabot alerts (`severity=critical`, plus `severity=high` filtered to `waitress`): zero open Waitress alerts remain, and no other package's alert count changed
+- [x] 2.3 Re-query open Dependabot alerts (`severity=critical`, plus `severity=high` filtered to `waitress`): zero open Waitress alerts remain, and no other package's alert count changed
 
 ## 3. Close-out
 

@@ -27,7 +27,7 @@ A historical-data or BQL request SHALL terminate with `ConnectionError` after a 
 
 ### Requirement: Historical and BQL requests terminate on a non-progress event stream
 
-A historical-data or BQL request SHALL terminate with `ConnectionError` after a bounded number of consecutive non-progress events without a terminal event. A non-progress event is an event that is neither a `TIMEOUT`, a `PARTIAL_RESPONSE`, a terminal `RESPONSE`, nor a `REQUEST_FAILURE`. Progress (`PARTIAL_RESPONSE`) SHALL reset the consecutive non-progress count.
+A historical-data or BQL request SHALL terminate with `ConnectionError` after a bounded number of consecutive non-progress events without a terminal event. A non-progress event is an event that is neither a `TIMEOUT`, a `PARTIAL_RESPONSE`, a terminal `RESPONSE`, nor a `REQUEST_FAILURE`. Progress — a `PARTIAL_RESPONSE` yielding at least one parsed result — SHALL reset the consecutive non-progress count. A `PARTIAL_RESPONSE` yielding no parsed results SHALL count as a non-progress event.
 
 #### Scenario: Only session-status events arrive
 
@@ -41,8 +41,13 @@ A historical-data or BQL request SHALL terminate with `ConnectionError` after a 
 
 #### Scenario: Partial response resets the non-progress count
 
-- **WHEN** non-progress events below the bound are followed by a `PARTIAL_RESPONSE`, then further non-progress events below the bound, then a terminal `RESPONSE`
+- **WHEN** non-progress events below the bound are followed by a `PARTIAL_RESPONSE` carrying results, then further non-progress events below the bound, then a terminal `RESPONSE`
 - **THEN** the request returns the collected results normally and does not raise
+
+#### Scenario: Content-free partial responses do not reset the non-progress count
+
+- **WHEN** a request receives only `PARTIAL_RESPONSE` events carrying no parsed results, with no terminal `RESPONSE` or `REQUEST_FAILURE`
+- **THEN** the request raises `ConnectionError` after the bounded consecutive non-progress count instead of looping forever
 
 ### Requirement: Request failure terminates historical and BQL requests with an error
 
@@ -79,7 +84,7 @@ A historical-data or BQL request that receives `PARTIAL_RESPONSE` results follow
 
 ### Requirement: Abandoned request cannot contaminate a later call
 
-When a historical-data or BQL request raises `ConnectionError` (by timeout count, non-progress count, or `REQUEST_FAILURE`), it SHALL stop the session before raising. Events belonging to the abandoned request SHALL NOT be consumed by a later call. A later call on the same instance SHALL NOT return results from the abandoned request and SHALL NOT terminate on the abandoned request's terminal event.
+When a historical-data or BQL request raises `ConnectionError` (timeout count, non-progress count, or `REQUEST_FAILURE`), it SHALL stop the session before raising and SHALL log the distinct termination cause, including the failure message for `REQUEST_FAILURE`. A later call on the same instance SHALL NOT consume the abandoned request's events, return its results, or terminate on its terminal event.
 
 #### Scenario: Late terminal event queued after timeout raise
 
@@ -90,3 +95,8 @@ When a historical-data or BQL request raises `ConnectionError` (by timeout count
 
 - **WHEN** a request is terminating with `ConnectionError` and stopping the session itself raises an exception
 - **THEN** the request still raises the original `ConnectionError`, not the stop exception, and logs the stop failure
+
+#### Scenario: Termination cause is recorded distinctly
+
+- **WHEN** a request terminates by timeout bound, by non-progress bound, or by `REQUEST_FAILURE`
+- **THEN** the log records the distinct cause for that termination, and for `REQUEST_FAILURE` includes the failure message, while the route-facing `ConnectionError` message remains the existing generic one

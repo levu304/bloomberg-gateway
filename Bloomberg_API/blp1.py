@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, NoReturn, Optional, Union, cast
 
 import blpapi
@@ -58,6 +58,73 @@ class BloombergApi(object):
                     logger.info("Failed to connect to Bloomberg and no diagnostic events available")
                 raise ConnectionError("Failed to start Bloomberg session")
             logger.debug(f"Started {self!r}")
+
+    def _consume_bounded_events(
+        self, consume_response_event: Callable[[Any], int], request_label: str
+    ) -> None:
+        """Consume events until terminal RESPONSE, bounding every non-terminal stream.
+
+        `consume_response_event` parses one PARTIAL_RESPONSE/RESPONSE event and
+        returns how many results it yielded; only a result-yielding partial
+        resets the non-progress counter. Abnormal termination stops the
+        session (guarded) and raises ConnectionError with the distinct cause.
+        """
+        timeout_counts = 0
+        non_progress_counts = 0
+
+        def _abort(cause: str) -> NoReturn:
+            # Stop discards the abandoned request's queued events so a
+            # later call cannot consume them as its own response.
+            # Guarded: a stop failure must not mask the abort error.
+            try:
+                self.session.stop()
+            except Exception:
+                logger.exception("Failed to stop Bloomberg session on %s abort", cause)
+            self._started = False
+            raise ConnectionError(f"{request_label} aborted: {cause}")
+
+        while True:
+            ev = self.session.nextEvent(timeout=500)
+            event_type = ev.eventType()
+
+            if event_type == blpapi.Event.TIMEOUT:
+                timeout_counts += 1
+                if timeout_counts > 20:
+                    _abort("timed out waiting for Bloomberg response")
+                continue
+
+            if event_type == blpapi.Event.REQUEST_STATUS:
+                failure: Any = None
+                for msg in ev:
+                    if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                        failure = msg
+                        break
+                if failure is not None:
+                    try:
+                        detail = failure.toPy()
+                    except Exception:
+                        detail = "<unprintable REQUEST_FAILURE message>"
+                    logger.error("%s failure: %s", request_label, detail)
+                    _abort("REQUEST_FAILURE from Bloomberg")
+                non_progress_counts += 1
+                if non_progress_counts > 20:
+                    _abort("stalled without progress waiting for Bloomberg response")
+            elif event_type in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
+                parsed = consume_response_event(ev)
+                if event_type == blpapi.Event.PARTIAL_RESPONSE:
+                    if parsed > 0:
+                        non_progress_counts = 0
+                    else:
+                        non_progress_counts += 1
+                        if non_progress_counts > 20:
+                            _abort("stalled without progress waiting for Bloomberg response")
+            else:
+                non_progress_counts += 1
+                if non_progress_counts > 20:
+                    _abort("stalled without progress waiting for Bloomberg response")
+
+            if event_type == blpapi.Event.RESPONSE:
+                break
 
     def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:
         """ "
@@ -355,86 +422,44 @@ class BloombergApi(object):
             self.session.sendRequest(request)
 
             items = []
-            timeout_counts = 0
-            non_progress_counts = 0
 
-            def _abort_request() -> NoReturn:
-                # Stop discards the abandoned request's queued events so a
-                # later call cannot consume them as its own response.
-                # Guarded: a stop failure must not mask the timeout error.
-                try:
-                    self.session.stop()
-                except Exception:
-                    logger.exception("Failed to stop Bloomberg session on historical data timeout")
-                self._started = False
-                raise ConnectionError(
-                    "Historical data request timed out waiting for Bloomberg response"
-                )
+            def _consume_historical_event(ev: Any) -> int:
+                parsed = 0
+                for msg in ev:
+                    if not msg.hasElement(blpapi.Name("securityData")):
+                        continue
+                    security = msg.getElement(blpapi.Name("securityData"))
+                    ticker = (
+                        security.getElementAsString(blpapi.Name("security"))
+                        if security.hasElement(blpapi.Name("security"))
+                        else None
+                    )
+                    if not security.hasElement(blpapi.Name("fieldData")):
+                        continue
+                    data_fields = security.getElement(blpapi.Name("fieldData"))
 
-            # Process received events
-            while True:
-                ev = self.session.nextEvent(timeout=500)
-                event_type = ev.eventType()
-
-                if event_type == blpapi.Event.TIMEOUT:
-                    timeout_counts += 1
-                    if timeout_counts > 20:
-                        _abort_request()
-                    continue
-
-                if event_type == blpapi.Event.REQUEST_STATUS:
-                    request_failed = False
-                    for msg in ev:
-                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
-                            request_failed = True
-                            break
-                    if request_failed:
-                        _abort_request()
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _abort_request()
-                elif event_type in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
-                    if event_type == blpapi.Event.PARTIAL_RESPONSE:
-                        non_progress_counts = 0
-                    for msg in ev:
-                        if not msg.hasElement(blpapi.Name("securityData")):
-                            continue
-                        security = msg.getElement(blpapi.Name("securityData"))
-                        ticker = (
-                            security.getElementAsString(blpapi.Name("security"))
-                            if security.hasElement(blpapi.Name("security"))
+                    for f in data_fields:
+                        date_str = (
+                            f.getElement(blpapi.Name("date")).getValueAsString()
+                            if f.hasElement(blpapi.Name("date"))
                             else None
                         )
-                        if not security.hasElement(blpapi.Name("fieldData")):
-                            continue
-                        data_fields = security.getElement(blpapi.Name("fieldData"))
+                        row: dict[str, Any] = {"ticker": ticker, "date": date_str}
+                        for field in fields:
+                            if f.hasElement(blpapi.Name(field)):
+                                try:
+                                    row[field] = f.getElement(
+                                        blpapi.Name(field)
+                                    ).getValueAsString()
+                                except Exception:
+                                    # Fall back to generic string of value
+                                    row[field] = str(f.getElement(blpapi.Name(field)).getValue())
+                        items.append(row)
+                        parsed += 1
+                return parsed
 
-                        for f in data_fields:
-                            date_str = (
-                                f.getElement(blpapi.Name("date")).getValueAsString()
-                                if f.hasElement(blpapi.Name("date"))
-                                else None
-                            )
-                            row: dict[str, Any] = {"ticker": ticker, "date": date_str}
-                            for field in fields:
-                                if f.hasElement(blpapi.Name(field)):
-                                    try:
-                                        row[field] = f.getElement(
-                                            blpapi.Name(field)
-                                        ).getValueAsString()
-                                    except Exception:
-                                        # Fall back to generic string of value
-                                        row[field] = str(
-                                            f.getElement(blpapi.Name(field)).getValue()
-                                        )
-                            items.append(row)
-                else:
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _abort_request()
-
-                if event_type == blpapi.Event.RESPONSE:
-                    break
+            # Process received events
+            self._consume_bounded_events(_consume_historical_event, "Historical data request")
         except Exception as e:
             logger.exception("Error while getting historical data")
             raise ConnectionError("Failed to retrieve historical data from Bloomberg") from e
@@ -621,58 +646,22 @@ class BloombergApi(object):
 
             response: dict[str, Any] = {}
             last_result: Any = None
-            timeout_counts = 0
-            non_progress_counts = 0
 
-            def _abort_request() -> NoReturn:
-                # Stop discards the abandoned request's queued events so a
-                # later call cannot consume them as its own response.
-                # Guarded: a stop failure must not mask the timeout error.
-                try:
-                    self.session.stop()
-                except Exception:
-                    logger.exception("Failed to stop Bloomberg session on BQL timeout")
-                self._started = False
-                raise ConnectionError("BQL request timed out waiting for Bloomberg response")
+            def _consume_bql_event(event: Any) -> int:
+                nonlocal last_result
+                parsed = 0
+                for msg in event:
+                    resDict = json.loads(msg.toPy())
+                    results = resDict.get("results", {})
+                    for key, result in results.items():
+                        column_name = key.replace("_", " ").title()
+                        values = result.get("valuesColumn", {}).get("values", [])
+                        response[column_name] = values
+                        last_result = result
+                        parsed += 1
+                return parsed
 
-            while True:
-                event = self.session.nextEvent(timeout=500)
-                eventType = event.eventType()
-
-                if eventType == blpapi.Event.TIMEOUT:
-                    timeout_counts += 1
-                    if timeout_counts > 20:
-                        _abort_request()
-                    continue
-
-                if eventType == blpapi.Event.REQUEST_STATUS:
-                    request_failed = False
-                    for msg in event:
-                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
-                            request_failed = True
-                            break
-                    if request_failed:
-                        _abort_request()
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _abort_request()
-                elif eventType in [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]:
-                    if eventType == blpapi.Event.PARTIAL_RESPONSE:
-                        non_progress_counts = 0
-                    for msg in event:
-                        resDict = json.loads(msg.toPy())
-                        results = resDict.get("results", {})
-                        for key, result in results.items():
-                            column_name = key.replace("_", " ").title()
-                            values = result.get("valuesColumn", {}).get("values", [])
-                            response[column_name] = values
-                            last_result = result
-                else:
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _abort_request()
-                if eventType == blpapi.Event.RESPONSE:
-                    break
+            self._consume_bounded_events(_consume_bql_event, "BQL request")
 
             if last_result and "idColumn" in last_result:
                 response["ID"] = last_result["idColumn"].get("values", [])

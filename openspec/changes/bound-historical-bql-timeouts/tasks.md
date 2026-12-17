@@ -13,7 +13,13 @@
 ## 3. Verification
 
 - [x] 3.1 Run the full test suite (`pytest`) and confirm all tests pass, including `field_search` timeout tests and route tests, with no existing test modified. Verify: pytest exit code 0.
-- [x] 3.2 Run `openspec validate --change "bound-historical-bql-timeouts"` and confirm it passes with the delta spec at `specs/historical-bql-request-timeout/spec.md`. Verify: validate output reports the change valid.
+- [x] 3.2 Run `openspec validate bound-historical-bql-timeouts --type change` and confirm it passes with the delta spec at `specs/historical-bql-request-timeout/spec.md`. Verify: validate output reports the change valid.
+
+## 4. Review follow-up: shared helper, diagnostics, coverage
+
+- [x] 4.1 Extract a shared bounded-loop helper in `Bloomberg_API/blp1.py` used by `get_historical_data` and `get_bql_data` (per-method parsing callbacks returning parsed-result count per event). Distinct abort reasons for timeout bound, non-progress bound, and `REQUEST_FAILURE`; log the `REQUEST_FAILURE` message before aborting; a content-free `PARTIAL_RESPONSE` counts as non-progress and only result-yielding partials reset the counter. Keep wrapper `ConnectionError` messages and success-path parsing unchanged; leave `field_search` untouched. Verify: `uv run pyscn check --select complexity,deadcode,deps Bloomberg_API Handle_BB_API tests` passes with no threshold change in `pyproject.toml`.
+- [x] 4.2 Add tests in `tests/test_core.py`: partial-resets-non-progress for historical and BQL (mirror `test_field_search_partial_response_resets_non_progress_count`); content-free-partial streams raise at the bound (both methods); BQL parity with historical — cumulative timeouts across partials, `RESPONSE` exactly at bound, later-call isolation after stop, stop-failure non-masking; abort-cause log assertions (distinct timeout / non-progress / failure records, failure message logged). Verify: `pytest tests/test_core.py -k "historical or bql"` passes.
+- [x] 4.3 Run full gates: `pytest` (all pass), `ruff check`, `pyscn check` as in 4.1, and `openspec validate bound-historical-bql-timeouts --type change` valid. Verify: every gate exit code 0.
 
 ## Workflow follow-up
 

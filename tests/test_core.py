@@ -1574,6 +1574,97 @@ def test_historical_stop_failure_does_not_mask_timeout_error(
     session._stop_error = None
 
 
+def test_historical_partial_response_resets_non_progress_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        _historical_events()[0],
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        _historical_response_event("2024-01-02"),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    rows = api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    assert rows == [
+        {"ticker": "ACB VN Equity", "date": "2024-01-01", "PX_LAST": "10.5"},
+        {"ticker": "ACB VN Equity", "date": "2024-01-02", "PX_LAST": "10.5"},
+    ]
+    assert session.stop_calls == 0
+
+
+def test_historical_content_free_partials_raise_at_non_progress_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage()]) for _ in range(25)
+    ]
+    events.append(_historical_response_event())
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to retrieve historical data from Bloomberg"):
+        api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    assert session.stop_calls == 1
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_historical_abort_causes_are_logged_distinctly(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    timeout_session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    )
+    timeout_api = _make_api(monkeypatch, timeout_session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="Failed to retrieve historical data from Bloomberg"),
+    ):
+        timeout_api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    timeout_causes = [
+        str(r.exc_info[1]) for r in caplog.records if r.exc_info and r.exc_info[1] is not None
+    ]
+    assert any("timed out" in cause for cause in timeout_causes)
+
+    caplog.clear()
+    stalled_session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(25)]
+    )
+    stalled_api = _make_api(monkeypatch, stalled_session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="Failed to retrieve historical data from Bloomberg"),
+    ):
+        stalled_api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    stalled_causes = [
+        str(r.exc_info[1]) for r in caplog.records if r.exc_info and r.exc_info[1] is not None
+    ]
+    assert any("stalled" in cause for cause in stalled_causes)
+
+
+def test_historical_request_failure_logs_failure_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.REQUEST_STATUS,
+                [ScriptedMessage(message_type="RequestFailure", py_value="invalid field XYZ")],
+            ),
+            _historical_response_event(),
+        ]
+    )
+    api = _make_api(monkeypatch, session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="Failed to retrieve historical data from Bloomberg"),
+    ):
+        api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    failure_records = [r for r in caplog.records if "invalid field XYZ" in r.getMessage()]
+    assert len(failure_records) == 1
+    assert failure_records[0].levelno == logging.ERROR
+    assert session.stop_calls == 1
+
+
 # --- blp1 BQL -------------------------------------------------------------------
 
 
@@ -1726,6 +1817,110 @@ def test_bql_request_failure_after_partial_raises(
     with pytest.raises(ConnectionError, match="Failed to execute BQL query"):
         api.get_bql_data(expression="get(id)")
     assert session.stop_calls == 1
+
+
+def test_bql_partial_response_resets_non_progress_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = _bql_message({"volume_by_day": {"valuesColumn": {"values": [100, 200]}}})
+    events = [
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [partial]),
+        *[ScriptedEvent(blpapi.Event.SESSION_STATUS) for _ in range(15)],
+        _bql_response_event(),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.get_bql_data(expression="get(id)") == {
+        "Volume By Day": [100, 200],
+        "Last Price": [10.5],
+    }
+    assert session.stop_calls == 0
+
+
+def test_bql_content_free_partials_raise_at_non_progress_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_bql_message({})]) for _ in range(25)
+    ]
+    events.append(_bql_response_event())
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to execute BQL query"):
+        api.get_bql_data(expression="get(id)")
+    assert session.stop_calls == 1
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_bql_cumulative_timeouts_across_partials_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = _bql_message({"volume_by_day": {"valuesColumn": {"values": [100, 200]}}})
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [partial]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(10)],
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [partial]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(11)],
+        _bql_response_event(),
+    ]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to execute BQL query"):
+        api.get_bql_data(expression="get(id)")
+    assert session.stop_calls == 1
+
+
+def test_bql_timeouts_exactly_at_bound_then_response_returns_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(20)]
+    events.append(_bql_response_event())
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+    assert api.get_bql_data(expression="get(id)") == {"Last Price": [10.5]}
+    assert session.stop_calls == 0
+    assert session.next_event_timeouts == [500] * 21
+
+
+def test_bql_after_timeout_stop_later_call_returns_only_own_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    events.append(_bql_response_event())
+    session = ScriptedSession(events)
+    api = _make_apibb(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to execute BQL query"):
+        api.get_bql_data(expression="get(id)")
+    assert api._started is False
+    session.queue.append(
+        ScriptedEvent(
+            blpapi.Event.RESPONSE,
+            [_bql_message({"other_metric": {"valuesColumn": {"values": [42]}}})],
+        )
+    )
+    assert api.get_bql_data(expression="get(id)") == {"Other Metric": [42]}
+    assert session.start_calls == 2
+
+
+def test_bql_stop_failure_does_not_mask_timeout_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    session = ScriptedSession(events, stop_error=RuntimeError("stop boom"))
+    api = _make_apibb(monkeypatch, session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="Failed to execute BQL query"),
+    ):
+        api.get_bql_data(expression="get(id)")
+    assert api._started is False
+    assert session.stop_calls == 1
+    stop_records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(stop_records) == 1
+    assert stop_records[0].levelno == logging.ERROR
+    assert stop_records[0].exc_info is not None
+    assert stop_records[0].exc_info[0] is RuntimeError
 
 
 # --- ApiBB wrapper forwarding ---------------------------------------------------

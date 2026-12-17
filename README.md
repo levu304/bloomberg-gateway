@@ -21,6 +21,41 @@ cd Bloomberg_API && uv run python app.py
 `ENV` is optional and defaults to `development` when unset; no env file is
 required. See `Bloomberg_API/.env.example` for the recognized values.
 
+Synchronous Bloomberg sessions are pooled per serving process (lazy,
+exclusive leases, healthy reuse, deterministic stop on discard/shutdown):
+
+- `BLOOMBERG_SYNC_POOL_SIZE` — positive integer slots, default `2`.
+  Counts idle, leased, reserved, and quarantined slots (a session whose
+  stop cannot be confirmed stays quarantined until process restart).
+- `BLOOMBERG_SYNC_POOL_WAIT_SECONDS` — positive finite checkout wait,
+  default `1`. Exhaustion returns the route's existing connection-error
+  response without sending a Bloomberg request.
+
+Missing or invalid values fall back to the corresponding default without
+failing startup. The cap is per serving process, so multiply by process
+count (and account for intraday fan-out) before tuning on a terminal.
+Confirm defaults with authorized terminal measurements (cold/warm latency,
+checkout saturation, simultaneous session headroom, native stop, orderly
+shutdown) before production enablement. Rollback trigger: sustained pool
+exhaustion, rising checkout timeouts, or quarantined slots after unconfirmed
+stops — roll back by redeploying the prior version (pool size 1 serializes
+work; it is not rollback).
+
+Terminal measurements, 2026-12-17 (authorized LAN terminal, temporary
+forwarding to its localhost-only API service; probe-only, not production
+wiring): cold session start 0.08–0.40 s, first `refdata` open 0.62–0.88 s,
+warm request 0.69 s (1.25 s including first open), concurrent pair
+0.69/0.71 s, third checkout at pool size 2 failed after 1.01 s, four
+simultaneous sessions started and opened service OK, native stop returned
+true in ~0.001 s and restart of the same native session returned false
+(fresh session required), orderly shutdown stopped the idle session,
+rejected new leases, and stopped the active session on return with zero
+quarantined slots. Defaults retained (`2` slots, `1` s wait); no deployment
+override. Caveat: every reference-data request returned
+`LIMIT / WORKFLOW_REVIEW_NEEDED (-4002)`, so warm figures are error-response
+latency — re-measure successful-data latency after workflow approval before
+enabling production data routes.
+
 Add a dependency to a workspace member (this updates that member's
 `pyproject.toml` and `uv.lock`):
 

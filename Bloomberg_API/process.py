@@ -1,6 +1,6 @@
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 import blpapi
 import numpy as np
@@ -8,36 +8,79 @@ from blpapi import Names
 
 
 def rec_events(
-    session: blpapi.Session, func: Callable[..., Iterator[Any]], **kwargs: Any
+    session: blpapi.Session,
+    func: Callable[..., Iterator[Any]],
+    on_abnormal: Optional[Callable[[], None]] = None,
+    /,
+    **kwargs: Any,
 ) -> Iterator[Any]:
     """
     Receive events received from Bloomberg
     Args:
         func: must be generator function
+        on_abnormal: called once if completion is unconfirmed (timeout break,
+            non-progress stall, terminal/failure message, or interrupted
+            parsing/iteration)
         **kwargs: arguments for input function
     Yields:
         Elements of Bloomberg responses
     """
     timeout_counts = 0
+    non_progress_counts = 0
     responses = [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]
     timeout = kwargs.pop("timeout", 500)
+    abnormal = False
 
-    while True:
-        ev = session.nextEvent(timeout=timeout)
-        if ev.eventType() in responses:
-            for msg in ev:
-                for r in func(msg=msg, **kwargs):
-                    yield r
-            if ev.eventType() == blpapi.Event.RESPONSE:
-                break
-        elif ev.eventType() == blpapi.Event.TIMEOUT:
-            timeout_counts += 1
-            if timeout_counts > 20:
-                break
-        else:
-            for _ in ev:
-                if getattr(ev, "messageType", lambda: None)() == blpapi.Name("SessionTerminated"):
+    def _mark_abnormal() -> None:
+        nonlocal abnormal
+        if not abnormal:
+            abnormal = True
+            if on_abnormal is not None:
+                on_abnormal()
+
+    try:
+        while True:
+            ev = session.nextEvent(timeout=timeout)
+            if ev.eventType() in responses:
+                yielded = False
+                for msg in ev:
+                    for r in func(msg=msg, **kwargs):
+                        yielded = True
+                        yield r
+                if ev.eventType() == blpapi.Event.RESPONSE:
                     break
+                if yielded:
+                    non_progress_counts = 0
+                else:
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _mark_abnormal()
+                        break
+            elif ev.eventType() == blpapi.Event.TIMEOUT:
+                timeout_counts += 1
+                if timeout_counts > 20:
+                    _mark_abnormal()
+                    break
+            else:
+                for msg in ev:
+                    message_type = msg.messageType()
+                    if message_type in (
+                        blpapi.Names.SESSION_TERMINATED,
+                        blpapi.Names.SESSION_STARTUP_FAILURE,
+                        blpapi.Names.REQUEST_FAILURE,
+                    ):
+                        _mark_abnormal()
+                        return
+                non_progress_counts += 1
+                if non_progress_counts > 20:
+                    _mark_abnormal()
+                    break
+    except GeneratorExit:
+        _mark_abnormal()
+        raise
+    except BaseException:
+        _mark_abnormal()
+        raise
 
 
 def process_ref(msg: blpapi.message.Message, **kwargs: Any) -> Iterator[OrderedDict[str, Any]]:

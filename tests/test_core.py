@@ -29,6 +29,7 @@ from process import (
     rec_events,
 )
 from pytz import timezone as pytz_timezone
+from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 
 # --- Local scriptable fakes -------------------------------------------------
@@ -318,10 +319,14 @@ class ScriptedSession:
         try_events: Optional[Iterable[ScriptedEvent]] = None,
         start_result: Union[bool, BaseException] = True,
         start_async_result: Union[bool, BaseException] = True,
-        open_service_result: Union[bool, Mapping[str, bool]] = True,
+        open_service_result: Union[bool, Mapping[str, bool], BaseException] = True,
         send_error: Optional[BaseException] = None,
+        send_error_submitted: bool = False,
         try_error: Optional[BaseException] = None,
         stop_error: Optional[BaseException] = None,
+        stop_result: Union[bool, None] = True,
+        next_error: Optional[BaseException] = None,
+        next_error_at: int = 1,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
         self.next_event_timeouts: list[Any] = []
@@ -330,8 +335,13 @@ class ScriptedSession:
         self._start_async_result = start_async_result
         self._open_service_result = open_service_result
         self._send_error = send_error
+        self._send_error_submitted = send_error_submitted
         self._try_error = try_error
         self._stop_error = stop_error
+        self._stop_result = stop_result
+        self._next_error = next_error
+        self._next_error_at = next_error_at
+        self._next_calls = 0
         self.sent_requests: list[Any] = []
         self.subscribe_calls: list[Any] = []
         self.unsubscribe_calls: list[Any] = []
@@ -344,6 +354,9 @@ class ScriptedSession:
 
     def nextEvent(self, timeout: Any = None) -> ScriptedEvent:
         self.next_event_timeouts.append(timeout)
+        self._next_calls += 1
+        if self._next_error is not None and self._next_calls == self._next_error_at:
+            raise self._next_error
         if not self.queue:
             raise AssertionError("ScriptedSession event queue exhausted")
         return self.queue.popleft()
@@ -365,15 +378,19 @@ class ScriptedSession:
             raise self._start_async_result
         return bool(self._start_async_result)
 
-    def stop(self) -> None:
+    def stop(self) -> Union[bool, None]:
         self.stop_calls += 1
         if self._stop_error is not None:
             raise self._stop_error
-        # Real session stop discards queued events for abandoned requests.
-        self.queue.clear()
+        if self._stop_result:
+            # Real session stop discards queued events for abandoned requests.
+            self.queue.clear()
+        return self._stop_result
 
     def openService(self, service_name: str) -> bool:
         self.open_service_calls.append(service_name)
+        if isinstance(self._open_service_result, BaseException):
+            raise self._open_service_result
         if isinstance(self._open_service_result, Mapping):
             return bool(self._open_service_result.get(service_name, False))
         return bool(self._open_service_result)
@@ -394,6 +411,8 @@ class ScriptedSession:
 
     def sendRequest(self, request: Any) -> None:
         if self._send_error is not None:
+            if self._send_error_submitted:
+                self.sent_requests.append(request)
             raise self._send_error
         self.sent_requests.append(request)
 
@@ -432,8 +451,9 @@ class ScriptedAsyncSession:
             self.handler(event, self)
         return True
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.stop_calls += 1
+        return True
 
     def openServiceAsync(self, service_name: str, correlation_id: Any = None) -> None:
         self.open_service_async_calls.append((service_name, correlation_id))
@@ -485,7 +505,7 @@ def test_rec_events_partial_then_response_yields_both_and_stops() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="unseen")]),
         ]
     )
-    result = list(rec_events(cast(blpapi.Session, session), func=_payloads))
+    result = list(rec_events(cast(blpapi.Session, session), _payloads))
     assert result == ["partial-1", "final"]
     assert len(session.queue) == 1
 
@@ -494,7 +514,7 @@ def test_rec_events_more_than_20_timeouts_terminates_without_hanging() -> None:
     events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
     events.append(ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]))
     session = ScriptedSession(events)
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == []
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == []
     # Broke on the 21st consecutive timeout; later events stay queued.
     assert len(session.queue) == 5
 
@@ -510,16 +530,15 @@ def test_rec_events_non_response_non_timeout_consumed_and_continues() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="final")]),
         ]
     )
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == [
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == [
         "partial",
         "final",
     ]
 
 
-def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
-    # Pin (issue #20): rec_events checks ev.messageType(), but messageType lives
-    # on Message, not Event, so the SessionTerminated break is dead — receiving
-    # continues past a terminated-session message to the next RESPONSE.
+def test_rec_events_session_terminated_message_ends_iteration_without_poll() -> None:
+    # Supersedes issue #20 pin: messageType lives on Message; a terminal
+    # message ends iteration immediately, so the queued RESPONSE is never polled.
     session = ScriptedSession(
         [
             ScriptedEvent(
@@ -529,7 +548,552 @@ def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
         ]
     )
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == ["after"]
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == []
+    assert session.next_event_timeouts == [500]
+    assert len(session.queue) == 1
+
+
+def _abnormal_tracker() -> tuple[list[bool], Callable[[], None]]:
+    calls: list[bool] = []
+    return calls, lambda: calls.append(True)
+
+
+def test_rec_events_clean_response_does_not_call_on_abnormal() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="ok")])]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["ok"]
+    assert calls == []
+
+
+def test_rec_events_timeout_calls_on_abnormal_and_preserves_partial() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    events = [
+        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+        *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+        ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+    ]
+    session = ScriptedSession(events)
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
+    assert calls == [True]
+
+
+def test_rec_events_parse_failure_calls_on_abnormal_and_reraises() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+
+    def bad_payloads(msg: ScriptedMessage) -> Iterator[Any]:
+        raise RuntimeError("parse boom")
+        yield  # pragma: no cover
+
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="x")])]
+    )
+    with pytest.raises(RuntimeError, match="parse boom"):
+        list(rec_events(cast(blpapi.Session, session), bad_payloads, on_abnormal))
+    assert calls == [True]
+
+
+def test_rec_events_session_terminated_calls_on_abnormal() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
+        ]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == []
+    assert calls == [True]
+    assert session.next_event_timeouts == [500]
+    assert len(session.queue) == 1
+
+
+_TERMINAL_EVENTS: list[tuple[str, int]] = [
+    ("RequestFailure", blpapi.Event.REQUEST_STATUS),
+    ("SessionTerminated", blpapi.Event.SESSION_STATUS),
+    ("SessionStartupFailure", blpapi.Event.SESSION_STATUS),
+]
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_rec_events_terminal_event_ends_iteration_without_poll(
+    message_type: str, event_type: int
+) -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+        ]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
+    assert calls == [True]
+    # No poll after the terminal event; the late RESPONSE stays unread.
+    assert session.next_event_timeouts == [500, 500]
+    assert len(session.queue) == 1
+
+
+def _unrelated_event() -> ScriptedEvent:
+    return ScriptedEvent(
+        blpapi.Event.SESSION_STATUS, [ScriptedMessage(message_type="SessionStarted")]
+    )
+
+
+def test_rec_events_21_unrelated_events_end_without_poll_and_call_on_abnormal() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            *[_unrelated_event() for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+        ]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
+    assert calls == [True]
+    # Ended on the 21st counted event: 1 partial poll + 21 unrelated polls.
+    assert session.next_event_timeouts == [500] * 22
+    assert len(session.queue) == 1
+
+
+def test_rec_events_empty_partials_count_toward_non_progress() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+
+    def nonempty_payloads(msg: ScriptedMessage) -> Iterator[Any]:
+        value = msg.toPy()
+        if value:
+            yield value
+
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            *[ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage()]) for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+        ]
+    )
+    result = list(rec_events(cast(blpapi.Session, session), nonempty_payloads, on_abnormal))
+    assert result == ["partial"]
+    assert calls == [True]
+    assert session.next_event_timeouts == [500] * 22
+    assert len(session.queue) == 1
+
+
+def test_rec_events_row_yielding_partial_resets_non_progress() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            *[_unrelated_event() for _ in range(20)],
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial-2")]),
+            *[_unrelated_event() for _ in range(20)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="final")]),
+        ]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == [
+        "partial",
+        "partial-2",
+        "final",
+    ]
+    assert calls == []
+
+
+def test_rec_events_timeout_does_not_reset_non_progress() -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            *[_unrelated_event() for _ in range(20)],
+            ScriptedEvent(blpapi.Event.TIMEOUT),
+            _unrelated_event(),
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+        ]
+    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
+    assert calls == [True]
+    # 1 partial + 20 unrelated + 1 timeout + 1 unrelated (21st counted) polls.
+    assert session.next_event_timeouts == [500] * 23
+    assert len(session.queue) == 1
+
+
+def _distinct_factory(
+    monkeypatch: pytest.MonkeyPatch, sessions: list[ScriptedSession]
+) -> list[ScriptedSession]:
+    created: list[ScriptedSession] = []
+    remaining = iter(sessions)
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = next(remaining)
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    return created
+
+
+def _one_slot_pool(
+    monkeypatch: pytest.MonkeyPatch, sessions: list[ScriptedSession]
+) -> tuple[SessionPool, list[ScriptedSession]]:
+    created = _distinct_factory(monkeypatch, sessions)
+
+    def factory() -> blp1_module.ApiBB:
+        api = blp1_module.ApiBB()
+        api.start()
+        return api
+
+    return SessionPool(factory, size=1, wait_seconds=0.2), created
+
+
+def test_field_data_timeout_preserves_partial_then_fresh_session_only_own_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "PX_LAST": 10.5}
+    ]
+    assert api.invalidated is True
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_bulk_data_timeout_marks_invalidated_and_next_call_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    partial = api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"])
+    assert partial == [{"ticker": "ACB VN Equity", "field": "PX_LAST", "value": 10.5}]
+    assert api.invalidated is True
+    assert api.get_bulk_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "field": "PX_LAST", "value": 42}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_field_data_interrupted_parse_marks_invalidated_and_next_call_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_security = el(
+        "securityData",
+        children=[
+            el(
+                "entry",
+                children=[
+                    el("security", value_error=True),
+                    el("fieldData", children=[el("PX_LAST", 10.5)]),
+                ],
+            )
+        ],
+    )
+    first = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage([bad_security])])]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    with pytest.raises(ConnectionError, match="Failed to retrieve field data"):
+        api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    assert api.invalidated is True
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_field_data_terminal_event_preserves_partial_shape_and_discards_session(
+    monkeypatch: pytest.MonkeyPatch, message_type: str, event_type: int
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "PX_LAST": 10.5}
+    ]
+    assert api.invalidated is True
+    # Terminal ended the read: no poll after it, late RESPONSE unread.
+    assert first.next_event_timeouts == [500, 500]
+    assert len(first.queue) == 1
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_bulk_data_terminal_event_preserves_partial_shape_and_discards_session(
+    monkeypatch: pytest.MonkeyPatch, message_type: str, event_type: int
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "field": "PX_LAST", "value": 10.5}
+    ]
+    assert api.invalidated is True
+    assert first.next_event_timeouts == [500, 500]
+    assert len(first.queue) == 1
+    assert api.get_bulk_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "field": "PX_LAST", "value": 42}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_field_data_empty_partial_stall_preserves_shape_and_pool_fresh_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage()]) for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "ACB VN Equity", "PX_LAST": 10.5}
+        ]
+        assert api.invalidated is True
+    # Ended on the 21st empty partial; release confirmed-stop frees the slot.
+    assert first.next_event_timeouts == [500] * 22
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+        ]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+def test_bulk_data_unrelated_stall_preserves_shape_and_pool_fresh_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            *[_unrelated_event() for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        assert api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "ACB VN Equity", "field": "PX_LAST", "value": 10.5}
+        ]
+        assert api.invalidated is True
+    assert first.next_event_timeouts == [500] * 22
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.get_bulk_data(["FPT VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "FPT VN Equity", "field": "PX_LAST", "value": 42}
+        ]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+def test_index_field_chained_request_after_lookup_timeout_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[
+            el("item", children=[el("Member Ticker and Exchange Code", "AAA")]),
+        ],
+        is_array=True,
+    )
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("VNINDEX INDEX", [member_field])],
+            ),
+            *[ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(21)],
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("AAA Equity", [el("PX_LAST", 7)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"]) == [
+        {"ticker": "AAA Equity", "PX_LAST": 7.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+def test_index_field_forwarded_on_abnormal_option_does_not_break_complete_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[el("item", children=[el("Member Ticker and Exchange Code", "AAA")])],
+        is_array=True,
+    )
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("VNINDEX INDEX", [member_field])]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("AAA Equity", [el("PX_LAST", 7)])]),
+        ]
+    )
+    api = _make_apibb(monkeypatch, session)
+    result = api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"], on_abnormal="forwarded")
+    assert result == [{"ticker": "AAA Equity", "PX_LAST": 7.0}]
+    assert api.invalidated is False
+
+
+def test_index_bulk_forwarded_on_abnormal_option_does_not_break_complete_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[el("item", children=[el("Member Ticker and Exchange Code", "AAA")])],
+        is_array=True,
+    )
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("VNINDEX INDEX", [member_field])]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("AAA Equity", [el("PX_LAST", 7)])]),
+        ]
+    )
+    api = _make_apibb(monkeypatch, session)
+    result = api.get_bulk_data_by_index(["VNINDEX"], ["PX_LAST"], on_abnormal="forwarded")
+    assert result == [{"ticker": "AAA Equity", "field": "PX_LAST", "value": 7}]
+    assert api.invalidated is False
 
 
 # --- blp1 field_search --------------------------------------------------------
@@ -559,6 +1123,13 @@ def _field_search_row(field_id: str) -> dict[str, Any]:
         "description": f"{field_id} description",
         "categoryName": ["Pricing"],
     }
+
+
+def _empty_field_search_event() -> ScriptedEvent:
+    return ScriptedEvent(
+        blpapi.Event.PARTIAL_RESPONSE,
+        [ScriptedMessage(payload={"fieldData": []})],
+    )
 
 
 def test_field_search_only_timeouts_raise_connection_error_issue8(
@@ -737,6 +1308,211 @@ def test_field_search_request_failure_returns_collected_rows(
     api = _make_api(monkeypatch, session)
     assert api.field_search("volume") == [_field_search_row("PX_LAST")]
     assert session.stop_calls == 0
+    assert api.invalidated is True
+
+
+def test_field_search_send_failure_preserves_error_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")])],
+        send_error=RuntimeError("send boom"),
+    )
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="send boom"):
+        api.field_search("volume")
+    assert api.invalidated is True
+    assert session.next_event_timeouts == []
+    assert len(session.queue) == 1
+
+
+def test_field_search_receive_failure_preserves_error_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ],
+        next_error=RuntimeError("receive boom"),
+        next_error_at=2,
+    )
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="receive boom"):
+        api.field_search("volume")
+    assert api.invalidated is True
+    assert session.next_event_timeouts == [500, 500]
+    assert len(session.queue) == 1
+
+
+def test_field_search_parse_failure_pooled_next_checkout_fresh_after_confirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            # Bad payload: no "fieldData" key -> KeyError during parsing,
+            # with the final RESPONSE still queued unread.
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(payload={})]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+
+    def factory() -> blp1_module.ApiBB:
+        api = blp1_module.ApiBB()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    with pool.acquire() as api:
+        with pytest.raises(KeyError):
+            api.field_search("volume")
+        assert api.invalidated is True
+        # Not yet stopped inside the lease; unread RESPONSE still queued.
+        assert len(first.queue) == 1
+    # Release stops the poisoned session (confirmed) and frees the slot.
+    assert first.stop_calls == 1
+    assert len(first.queue) == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("message_type", ["SessionTerminated", "SessionStartupFailure"])
+def test_field_search_terminal_session_event_raises_without_poll_and_not_idle(
+    monkeypatch: pytest.MonkeyPatch, message_type: str
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type=message_type)],
+            ),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+    # No poll after the terminal event; guarded abort stopped the session.
+    assert first.next_event_timeouts == [500, 500]
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+def test_field_search_empty_partials_abort_at_bound_pooled_fresh_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            *[_empty_field_search_event() for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+    # Aborted on the 21st empty partial; no poll for the queued RESPONSE.
+    assert first.next_event_timeouts == [500] * 21
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+def test_field_search_row_after_20_empty_partials_resets_then_aborts_pooled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            *[_empty_field_search_event() for _ in range(20)],
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            *[_empty_field_search_event() for _ in range(21)],
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+    # 20 empty + row partial (reset) + 21 empty: abort, no poll afterwards.
+    assert first.next_event_timeouts == [500] * 42
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_field_search_abort_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ],
+        stop_error=stop_error,
+        stop_result=stop_result,
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="timed out"):
+            api.field_search("volume")
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500, 500]
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
 
 
 # --- process.process_ref / elemValue / failure classification -----------------
@@ -1222,38 +1998,384 @@ def test_blp1_start_raising_raises_connection_error(
     assert api._started is False
 
 
-def test_blp1_start_del_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_blp1_start_raising_marks_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=RuntimeError("boom"))
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+
+
+def test_blp1_start_false_marks_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=False)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+
+
+def test_blp1_refresh_stop_failure_blocks_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(start_result=True)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    api.start()
+    api._mark_invalidated()
+    first._stop_error = RuntimeError("stop boom")
+    with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+        api.start()
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.invalidated is True
+    first._stop_error = None
+    api.start()
+    assert created == [first, second]
+    assert second.start_calls == 1
+
+
+def test_blp1_refresh_stop_false_blocks_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(start_result=True, stop_result=False)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    api.start()
+    api._mark_invalidated()
+    with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+        api.start()
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.invalidated is True
+    first._stop_result = True
+    api.start()
+    assert created == [first, second]
+    assert second.start_calls == 1
+
+
+@pytest.mark.parametrize("start_result", [False, RuntimeError("boom")])
+def test_blp1_failed_start_then_next_start_uses_fresh_session(
+    monkeypatch: pytest.MonkeyPatch, start_result: Union[bool, BaseException]
+) -> None:
+    first = ScriptedSession(start_result=start_result)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+    api.start()
+    assert created == [first, second]
+    assert first.stop_calls == 1
+    assert second.start_calls == 1
+    assert api.invalidated is False
+    assert api._started is True
+
+
+def test_blp1_close_after_start_stops_once_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = ScriptedSession(start_result=True)
     api = _make_api(monkeypatch, session)
     api.start()
     assert session.stop_calls == 0
-    del api
-    gc.collect()
+    assert api.close() is True
+    assert api.close() is True
     assert session.stop_calls == 1
+    assert api._started is False
 
 
-def test_blp1_del_without_start_calls_session_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Prod __del__ is unconditional: a never-started instance still stops
-    # its session on destruction.
+def test_blp1_close_without_start_stops_once(monkeypatch: pytest.MonkeyPatch) -> None:
     session = ScriptedSession(start_result=True)
     api = _make_api(monkeypatch, session)
     assert session.start_calls == 0
+    assert api.close() is True
+    assert api.close() is True
+    assert session.stop_calls == 1
+
+
+def test_blp1_close_partial_construction_does_not_raise() -> None:
+    api = object.__new__(blp1_module.BloombergApi)
+    assert api.close() is True
+    api.__del__()
+
+
+def test_blp1_close_stop_failure_logged_without_raising(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(start_result=True, stop_error=RuntimeError("stop boom"))
+    api = _make_api(monkeypatch, session)
+    api.start()
+    with caplog.at_level(logging.ERROR, logger=blp1_module.logger.name):
+        assert api.close() is False
+    assert api.close() is False
+    assert session.stop_calls == 1
+    assert api._started is False
+    records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[0] is RuntimeError
+
+
+def test_blp1_close_stop_false_is_not_confirmed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(start_result=True, stop_result=False)
+    api = _make_api(monkeypatch, session)
+    api.start()
+    with caplog.at_level(logging.ERROR, logger=blp1_module.logger.name):
+        assert api.close() is False
+    assert api.close() is False
+    assert session.stop_calls == 1
+    assert api._started is False
+    assert api.invalidated is True
+    records = [r for r in caplog.records if "Failed to stop" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+
+
+def test_pooled_native_stop_false_quarantines_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=True, stop_result=False)
+    monkeypatch.setattr(blpapi, "Session", _session_factory(session))
+
+    def factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        api._mark_invalidated()
+    assert session.stop_calls == 1
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_refresh_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(start_result=True)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def session_factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", session_factory)
+
+    def api_factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(api_factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        api._mark_invalidated()
+        first._stop_error = stop_error
+        first._stop_result = stop_result
+        with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+            api.start()
+        assert created == [first]
+        assert first.stop_calls == 1
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
+
+
+_OPEN_FAILURE_CASES: list[tuple[str, str, Any]] = [
+    ("field_search", "//blp/apiflds", []),
+    ("get_field_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_bulk_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_historical_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_bql_data", "//blp/bqlsvc", "Failed to open //blp/bqlsvc"),
+]
+
+
+def _call_sync_method(api: blp1_module.BloombergApi, method: str) -> Any:
+    if method == "field_search":
+        return api.field_search("volume")
+    if method == "get_field_data":
+        return api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    if method == "get_bulk_data":
+        return api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"])
+    if method == "get_historical_data":
+        return api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    return api.get_bql_data(expression="get(id)")
+
+
+@pytest.mark.parametrize(("method", "service", "expected"), _OPEN_FAILURE_CASES)
+def test_service_open_false_invalidates_without_retry(
+    monkeypatch: pytest.MonkeyPatch, method: str, service: str, expected: Any
+) -> None:
+    session = ScriptedSession(open_service_result=False)
+    api = _make_api(monkeypatch, session)
+    assert _call_sync_method(api, method) == expected
+    assert api.invalidated is True
+    assert session.open_service_calls == [service]
+    assert session.sent_requests == []
+
+
+@pytest.mark.parametrize(("method", "service", "expected"), _OPEN_FAILURE_CASES)
+def test_service_open_raise_invalidates_and_preserves_error(
+    monkeypatch: pytest.MonkeyPatch, method: str, service: str, expected: Any
+) -> None:
+    session = ScriptedSession(open_service_result=RuntimeError("open boom"))
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="open boom"):
+        _call_sync_method(api, method)
+    assert api.invalidated is True
+    assert session.open_service_calls == [service]
+    assert session.sent_requests == []
+
+
+def test_pooled_service_open_false_fresh_checkout_after_confirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(open_service_result=False)
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+
+    def factory() -> blp1_module.ApiBB:
+        api = blp1_module.ApiBB()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    with pool.acquire() as api:
+        assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == "Failed to open //blp/refdata"
+        assert api.invalidated is True
+    assert first.stop_calls == 1
+    assert pool.slots_used == 0
+    assert pool.quarantined_count == 0
+    with pool.acquire() as api:
+        assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+        ]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_result", "stop_error"), [(False, None), (True, RuntimeError("stop boom"))]
+)
+def test_pooled_service_open_false_quarantines_after_unconfirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_result: bool,
+    stop_error: Optional[BaseException],
+) -> None:
+    session = ScriptedSession(
+        open_service_result=False, stop_result=stop_result, stop_error=stop_error
+    )
+    monkeypatch.setattr(blpapi, "Session", _session_factory(session))
+
+    def factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == "Failed to open //blp/refdata"
+        assert api.invalidated is True
+    assert session.stop_calls == 1
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    pool.shutdown()
+
+
+def test_blp1_finalizer_after_close_does_not_stop_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=True)
+    api = _make_api(monkeypatch, session)
+    api.start()
+    assert api.close() is True
     del api
     gc.collect()
     assert session.stop_calls == 1
 
 
-def test_blp1_del_failed_init_raises_attribute_error() -> None:
-    # Prod __del__ assumes self.session exists; an instance that never ran
-    # __init__ raises AttributeError from __del__ (CPython would ignore and
-    # merely report it during GC). Call __del__ directly to expose it, then
-    # give the instance a session so real GC cleanup stays silent.
-    api = object.__new__(blp1_module.BloombergApi)
-    with pytest.raises(AttributeError, match="object has no attribute 'session'"):
-        api.__del__()
-    api.session = cast(blpapi.Session, ScriptedSession())
-    del api
-    gc.collect()
+def test_blp1_start_after_timeout_uses_fresh_native_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession([ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)])
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")])]
+    )
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.ApiBB()
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_search("volume")
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.field_search("volume") == [_field_search_row("VOLUME")]
+    assert created == [first, second]
+    assert second.start_calls == 1
+    assert first.start_calls == 1
 
 
 # --- blp1 historical data -------------------------------------------------------
@@ -1661,6 +2783,184 @@ def test_historical_request_failure_logs_failure_message(
     assert session.stop_calls == 1
 
 
+@pytest.mark.parametrize("message_type", ["SessionTerminated", "SessionStartupFailure"])
+def test_historical_terminal_session_event_raises_without_poll_and_not_idle(
+    monkeypatch: pytest.MonkeyPatch, message_type: str
+) -> None:
+    first = ScriptedSession(
+        [
+            _historical_events()[0],
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type=message_type)],
+            ),
+            _historical_response_event("2024-01-02"),
+        ]
+    )
+    second = ScriptedSession([_historical_response_event("2024-01-03")])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(
+            ConnectionError, match="Failed to retrieve historical data from Bloomberg"
+        ):
+            api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert api.invalidated is True
+    assert first.next_event_timeouts == [500, 500]
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        rows = api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert rows == [{"ticker": "ACB VN Equity", "date": "2024-01-03", "PX_LAST": "10.5"}]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_historical_abort_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(
+        [
+            _historical_events()[0],
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionTerminated")],
+            ),
+            _historical_response_event("2024-01-02"),
+        ],
+        stop_error=stop_error,
+        stop_result=stop_result,
+    )
+    second = ScriptedSession([_historical_response_event("2024-01-03")])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(
+            ConnectionError, match="Failed to retrieve historical data from Bloomberg"
+        ):
+            api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500, 500]
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("method", ["get_field_data", "get_bulk_data"])
+def test_pooled_reference_interrupt_at_send_discards_session(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    interrupt = KeyboardInterrupt()
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE, [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])]
+            )
+        ],
+        send_error=interrupt,
+        send_error_submitted=True,
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE, [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])]
+            )
+        ]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            getattr(api, method)(["ACB VN Equity"], ["PX_LAST"])
+        assert excinfo.value is interrupt
+        assert len(first.sent_requests) == 1
+        assert api.invalidated is True
+        assert created == [first]
+    assert first.stop_calls == 1
+    with pool.acquire() as api:
+        result = getattr(api, method)(["ACB VN Equity"], ["PX_LAST"])
+    assert created == [first, second]
+    assert result[0]["ticker"] == "ACB VN Equity"
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["historical", "bql"])
+def test_pooled_interrupt_during_receive_discards_session(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    if operation == "historical":
+        queued = _historical_response_event("2024-01-02")
+        fresh = _historical_response_event("2024-01-03")
+
+        def call(api: Any) -> Any:
+            return api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    else:
+        queued = ScriptedEvent(
+            blpapi.Event.RESPONSE,
+            [_bql_message({"last_price": {"valuesColumn": {"values": [10.5]}}})],
+        )
+        fresh = ScriptedEvent(
+            blpapi.Event.RESPONSE,
+            [_bql_message({"last_price": {"valuesColumn": {"values": [42]}}})],
+        )
+
+        def call(api: Any) -> Any:
+            return api.get_bql_data(expression="get(id)")
+
+    first = ScriptedSession([queued], next_error=KeyboardInterrupt())
+    second = ScriptedSession([fresh])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt):
+            call(api)
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500]
+    assert first.stop_calls == 1
+    with pool.acquire() as api:
+        result = call(api)
+    assert created == [first, second]
+    if operation == "historical":
+        assert "2024-01-03" in {str(row["date"])[:10] for row in result}
+    else:
+        assert result == {"Last Price": [42]}
+    pool.shutdown()
+
+
+def test_pooled_interrupt_with_unconfirmed_stop_is_quarantined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [_historical_response_event("2024-01-02")],
+        next_error=KeyboardInterrupt(),
+        stop_result=False,
+    )
+    second = ScriptedSession([_historical_response_event("2024-01-03")])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt):
+            api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert api.invalidated is True
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
+
+
 # --- blp1 BQL -------------------------------------------------------------------
 
 
@@ -1939,6 +3239,38 @@ def test_bql_request_failure_logs_failure_message(
     assert len(failure_records) == 1
     assert failure_records[0].levelno == logging.ERROR
     assert session.stop_calls == 1
+
+
+@pytest.mark.parametrize("message_type", ["SessionTerminated", "SessionStartupFailure"])
+def test_bql_terminal_session_event_raises_without_poll_and_not_idle(
+    monkeypatch: pytest.MonkeyPatch, message_type: str
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_bql_message({"volume_by_day": {"valuesColumn": {"values": [100, 200]}}})],
+            ),
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type=message_type)],
+            ),
+            _bql_response_event(),
+        ]
+    )
+    second = ScriptedSession([_bql_response_event()])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(ConnectionError, match="Failed to execute BQL query"):
+            api.get_bql_data(expression="get(id)")
+        assert api.invalidated is True
+    assert first.next_event_timeouts == [500, 500]
+    assert first.stop_calls == 1
+    assert pool.idle_count == 0
+    with pool.acquire() as api:
+        assert api.get_bql_data(expression="get(id)") == {"Last Price": [10.5]}
+    assert created == [first, second]
+    pool.shutdown()
 
 
 # --- ApiBB wrapper forwarding ---------------------------------------------------

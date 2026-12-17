@@ -24,24 +24,133 @@ logger = logging.getLogger(__name__)
 
 class BloombergApi(object):
     def __init__(self) -> None:
+        self.session: blpapi.Session = cast(blpapi.Session, None)
+        self.sessionOptions: blpapi.SessionOptions = cast(blpapi.SessionOptions, None)
         self._started = False
-        self.sessionOptions = blpapi.SessionOptions()
-        self.sessionOptions.setServerHost(blpHost)
-        self.sessionOptions.setClientMode(2)
-        self.session = blpapi.Session(self.sessionOptions)
+        self._invalidated = False
+        self._stopped = False
+        self._closed = False
+        self._close_ok = True
+        self._refresh_stop_unconfirmed = False
+        self._abort_stop_unconfirmed = False
+        self._create_session()
+
+    def _create_session(self) -> None:
+        options = blpapi.SessionOptions()
+        options.setServerHost(blpHost)
+        options.setClientMode(2)
+        self.sessionOptions = options
+        self.session = blpapi.Session(options)
+        self._started = False
+        self._invalidated = False
+        self._stopped = False
+        self._refresh_stop_unconfirmed = False
+        self._abort_stop_unconfirmed = False
+
+    @property
+    def invalidated(self) -> bool:
+        return bool(getattr(self, "_invalidated", False))
+
+    def _mark_invalidated(self) -> None:
+        self._invalidated = True
+
+    def _open_service(self, service: str) -> bool:
+        """Open a service; a false return or raise invalidates this session."""
+        try:
+            opened = self.session.openService(service)
+        except Exception:
+            self._mark_invalidated()
+            raise
+        if not opened:
+            self._mark_invalidated()
+        return bool(opened)
+
+    def _stop_session(self, cause: str) -> bool:
+        session = getattr(self, "session", None)
+        if session is None or getattr(self, "_stopped", True):
+            self._started = False
+            return True
+        try:
+            stopped = session.stop()
+        except Exception:
+            logger.exception("Failed to stop Bloomberg session on %s", cause)
+            self._started = False
+            return False
+        if not stopped:
+            logger.error(
+                "Failed to stop Bloomberg session on %s: stop() returned %r", cause, stopped
+            )
+            self._started = False
+            return False
+        self._stopped = True
+        self._started = False
+        return True
+
+    def _invalidate_and_stop(self, cause: str) -> bool:
+        """Mark reuse unsafe and stop; log stop failure, never raise."""
+        self._mark_invalidated()
+        if not self._stop_session(cause):
+            # Retain until lease release: later cleanup confirming stop
+            # must not clear this outcome for a pooled wrapper. Standalone
+            # start() still retries stop before creating a replacement.
+            self._abort_stop_unconfirmed = True
+            return False
+        return True
+
+    def close(self) -> bool:
+        """Stop session once. Return True when stop is confirmed or no session."""
+        if getattr(self, "_closed", False):
+            return bool(getattr(self, "_close_ok", True))
+        self._closed = True
+        if getattr(self, "session", None) is None:
+            self._close_ok = True
+            return True
+        ok = self._stop_session("close")
+        self._close_ok = ok
+        if not ok:
+            self._mark_invalidated()
+        return ok
 
     def __del__(self) -> None:
-        """Exit session the class instance is being destroyed."""
-        self.session.stop()
+        """Guarded finalizer for legacy callers; pooled use never relies on it."""
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "BloombergApi":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     def start(self) -> None:
-        """Start the blpapi.Session and open relevant services."""
+        """Start session, creating a fresh native session after invalidation/stop."""
+        if getattr(self, "_started", False) and not self.invalidated:
+            return
+        if getattr(self, "_closed", False):
+            raise ConnectionError("Bloomberg session is closed")
+        if (
+            getattr(self, "session", None) is None
+            or self.invalidated
+            or getattr(self, "_stopped", False)
+        ):
+            if getattr(self, "session", None) is not None and not getattr(self, "_stopped", True):
+                if not self._stop_session("session refresh"):
+                    # Retain until lease release: later cleanup confirming stop
+                    # must not clear this outcome for a pooled wrapper.
+                    self._refresh_stop_unconfirmed = True
+                    raise ConnectionError("Bloomberg session stop could not be confirmed")
+            self._create_session()
+        session = self.session
+        assert session is not None
         if not self._started:
             try:
-                started = self.session.start()
+                started = session.start()
                 self._started = bool(started)
             except Exception as e:
                 self._started = False
+                self._mark_invalidated()
                 logger.exception("Exception when starting Bloomberg session")
                 raise ConnectionError("Failed to start Bloomberg session") from e
             if not self._started:
@@ -56,6 +165,7 @@ class BloombergApi(object):
                     logger.info(f"Failed to connect to Bloomberg:\n{msg}")
                 except Exception:
                     logger.info("Failed to connect to Bloomberg and no diagnostic events available")
+                self._mark_invalidated()
                 raise ConnectionError("Failed to start Bloomberg session")
             logger.debug(f"Started {self!r}")
 
@@ -73,14 +183,8 @@ class BloombergApi(object):
         non_progress_counts = 0
 
         def _abort(cause: str) -> NoReturn:
-            # Stop discards the abandoned request's queued events so a
-            # later call cannot consume them as its own response.
-            # Guarded: a stop failure must not mask the abort error.
-            try:
-                self.session.stop()
-            except Exception:
-                logger.exception("Failed to stop Bloomberg session on %s abort", cause)
-            self._started = False
+            # Stop discards abandoned events; failure must not mask abort error.
+            self._invalidate_and_stop(f"{cause} abort")
             raise ConnectionError(f"{request_label} aborted: {cause}")
 
         while True:
@@ -119,6 +223,12 @@ class BloombergApi(object):
                         if non_progress_counts > 20:
                             _abort("stalled without progress waiting for Bloomberg response")
             else:
+                for msg in ev:
+                    if msg.messageType() in (
+                        blpapi.Names.SESSION_TERMINATED,
+                        blpapi.Names.SESSION_STARTUP_FAILURE,
+                    ):
+                        _abort(f"{msg.messageType()} from Bloomberg")
                 non_progress_counts += 1
                 if non_progress_counts > 20:
                     _abort("stalled without progress waiting for Bloomberg response")
@@ -133,7 +243,7 @@ class BloombergApi(object):
             search_spec: search keyword
         """
         rows: list[dict[str, Any]] = []
-        if self.session.openService("//blp/apiflds"):
+        if self._open_service("//blp/apiflds"):
             apifldsService = self.session.getService("//blp/apiflds")
 
             request = apifldsService.createRequest("FieldSearchRequest")
@@ -145,85 +255,100 @@ class BloombergApi(object):
 
             request.set(blpapi.Name("returnFieldDocumentation"), False)
 
-            self.session.sendRequest(request)
+            try:
+                self.session.sendRequest(request)
 
-            done = False
-            timeout_counts = 0
-            non_progress_counts = 0
+                done = False
+                timeout_counts = 0
+                non_progress_counts = 0
 
-            def _raise_timed_out() -> NoReturn:
-                # Stop discards the abandoned request's queued events so a
-                # later search cannot consume them as its own response.
-                # Guarded: a stop failure must not mask the timeout error.
-                try:
-                    self.session.stop()
-                except Exception:
-                    logger.exception("Failed to stop Bloomberg session on field search timeout")
-                self._started = False
-                raise ConnectionError("Field search timed out waiting for Bloomberg response")
+                def _raise_aborted() -> NoReturn:
+                    # Stop discards abandoned events; failure must not mask the
+                    # abort error. All abort causes keep this existing message.
+                    self._invalidate_and_stop("field search abort")
+                    raise ConnectionError("Field search timed out waiting for Bloomberg response")
 
-            while not done:
-                event = self.session.nextEvent(timeout=500)
-                eventType = event.eventType()
+                while not done:
+                    event = self.session.nextEvent(timeout=500)
+                    eventType = event.eventType()
 
-                if eventType == blpapi.Event.TIMEOUT:
-                    timeout_counts += 1
-                    if timeout_counts > 20:
-                        _raise_timed_out()
-                    continue
+                    if eventType == blpapi.Event.TIMEOUT:
+                        timeout_counts += 1
+                        if timeout_counts > 20:
+                            _raise_aborted()
+                        continue
 
-                if eventType == blpapi.Event.REQUEST_STATUS:
-                    request_failed = False
-                    for msg in event:
-                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
-                            # Request has failed, exit
-                            print(msg)
+                    if eventType == blpapi.Event.REQUEST_STATUS:
+                        request_failed = False
+                        for msg in event:
+                            if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                                # Request has failed, exit
+                                print(msg)
 
-                            done = True
-                            request_failed = True
-                            break
-                    if not request_failed:
+                                done = True
+                                request_failed = True
+                                self._mark_invalidated()
+                                break
+                        if not request_failed:
+                            non_progress_counts += 1
+                            if non_progress_counts > 20:
+                                _raise_aborted()
+
+                    elif (
+                        eventType == blpapi.Event.PARTIAL_RESPONSE
+                        or eventType == blpapi.Event.RESPONSE
+                    ):
+                        rows_before = len(rows)
+                        for msg in event:
+                            fields = msg["fieldData"]
+                            for field in fields:
+                                fieldId = field["id"]
+                                if "fieldInfo" in field:
+                                    fieldInfo = field["fieldInfo"]
+                                    # fieldMnemonic = fieldInfo["mnemonic"]
+                                    # fieldDesc = fieldInfo["description"]
+
+                                    cat_objs = fieldInfo["categoryName"]
+                                    categs = []
+                                    for categ in cat_objs:
+                                        categs.append(categ)
+
+                                    row = {
+                                        "fieldId": fieldId,
+                                        "mnemonic": fieldInfo["mnemonic"],
+                                        "description": fieldInfo["description"],
+                                        "categoryName": categs,
+                                    }
+                                    rows.append(row)
+                                else:
+                                    errorMsg = field["fieldError"]["message"]
+                                    print(f" ERROR: {fieldId} - {errorMsg}")
+                                    row = {"fieldId": fieldId, "errorMsg": errorMsg}
+                                    rows.append(row)
+                        if eventType == blpapi.Event.PARTIAL_RESPONSE:
+                            # Only a partial that added rows (incl. field-error
+                            # rows) resets; empty partials count as non-progress.
+                            if len(rows) > rows_before:
+                                non_progress_counts = 0
+                            else:
+                                non_progress_counts += 1
+                                if non_progress_counts > 20:
+                                    _raise_aborted()
+                    else:
+                        for msg in event:
+                            if msg.messageType() in (
+                                blpapi.Names.SESSION_TERMINATED,
+                                blpapi.Names.SESSION_STARTUP_FAILURE,
+                            ):
+                                _raise_aborted()
                         non_progress_counts += 1
                         if non_progress_counts > 20:
-                            _raise_timed_out()
-
-                elif (
-                    eventType == blpapi.Event.PARTIAL_RESPONSE or eventType == blpapi.Event.RESPONSE
-                ):
-                    if eventType == blpapi.Event.PARTIAL_RESPONSE:
-                        non_progress_counts = 0
-                    for msg in event:
-                        fields = msg["fieldData"]
-                        for field in fields:
-                            fieldId = field["id"]
-                            if "fieldInfo" in field:
-                                fieldInfo = field["fieldInfo"]
-                                # fieldMnemonic = fieldInfo["mnemonic"]
-                                # fieldDesc = fieldInfo["description"]
-
-                                cat_objs = fieldInfo["categoryName"]
-                                categs = []
-                                for categ in cat_objs:
-                                    categs.append(categ)
-
-                                row = {
-                                    "fieldId": fieldId,
-                                    "mnemonic": fieldInfo["mnemonic"],
-                                    "description": fieldInfo["description"],
-                                    "categoryName": categs,
-                                }
-                                rows.append(row)
-                            else:
-                                errorMsg = field["fieldError"]["message"]
-                                print(f" ERROR: {fieldId} - {errorMsg}")
-                                row = {"fieldId": fieldId, "errorMsg": errorMsg}
-                                rows.append(row)
-                else:
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _raise_timed_out()
-                if eventType == blpapi.Event.RESPONSE:
-                    done = True
+                            _raise_aborted()
+                    if eventType == blpapi.Event.RESPONSE:
+                        done = True
+            except BaseException:
+                self._mark_invalidated()
+                raise
         return rows
 
     def get_field_data(
@@ -248,7 +373,7 @@ class BloombergApi(object):
         if isinstance(flds, str):
             flds = [flds]
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         svc = self.session.getService("//blp/refdata")
@@ -266,6 +391,7 @@ class BloombergApi(object):
             ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
             ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
+        completed = False
         try:
             self.session.sendRequest(req)
 
@@ -274,12 +400,13 @@ class BloombergApi(object):
             current_batch = []
             batch_frames = []
 
-            for entry in rec_events(self.session, func=process_ref, **kwargs):
+            for entry in rec_events(self.session, process_ref, self._mark_invalidated, **kwargs):
                 current_batch.append(entry)
                 if len(current_batch) >= batch_size:
                     batch_frames.append(pd.DataFrame(current_batch))
                     current_batch = []
 
+            completed = not self.invalidated
             if current_batch:
                 batch_frames.append(pd.DataFrame(current_batch))
 
@@ -294,8 +421,14 @@ class BloombergApi(object):
             result.columns.name = None
             return result.to_dict("records")
         except Exception as e:
+            if not completed:
+                self._mark_invalidated()
             logger.exception("Error while getting field data")
             raise ConnectionError("Failed to retrieve field data from Bloomberg") from e
+        except BaseException:
+            if not completed:
+                self._mark_invalidated()
+            raise
 
     def get_bulk_data(
         self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
@@ -321,7 +454,7 @@ class BloombergApi(object):
         if isinstance(flds, str):
             flds = [flds]
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         svc = self.session.getService("//blp/refdata")
@@ -339,13 +472,21 @@ class BloombergApi(object):
             ovrd.setElement(blpapi.Name("fieldId"), ovrd_fld)
             ovrd.setElement(blpapi.Name("value"), ovrd_val)
 
+        completed = False
         try:
             self.session.sendRequest(req)
-            res = list(rec_events(self.session, process_ref, **kwargs))
+            res = list(rec_events(self.session, process_ref, self._mark_invalidated, **kwargs))
+            completed = not self.invalidated
             return res
         except Exception as e:
+            if not completed:
+                self._mark_invalidated()
             logger.exception("Error while getting bulk data")
             raise ConnectionError("Failed to retrieve bulk data from Bloomberg") from e
+        except BaseException:
+            if not completed:
+                self._mark_invalidated()
+            raise
 
     def get_historical_data(
         self,
@@ -383,7 +524,7 @@ class BloombergApi(object):
         end_date = utils.fmt_dt(end_date, fmt="%Y%m%d")
         start_date = utils.fmt_dt(start_date, fmt="%Y%m%d")
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         refDataService = self.session.getService("//blp/refdata")
@@ -459,8 +600,12 @@ class BloombergApi(object):
             # Process received events
             self._consume_bounded_events(_consume_historical_event, "Historical data request")
         except Exception as e:
+            self._mark_invalidated()
             logger.exception("Error while getting historical data")
             raise ConnectionError("Failed to retrieve historical data from Bloomberg") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
 
         if df:
             res: Any = pd.DataFrame(items)
@@ -564,7 +709,7 @@ class BloombergApi(object):
                 "PRICE_LAST_TIME_RT",
             }
 
-        if not self.session.openService("//blp/mktdata"):
+        if not self._open_service("//blp/mktdata"):
             checkFailures(self.session)
             return "Failed to openSerivce //blp/mktdata"  # type: ignore[return-value]  # generator early-exit
 
@@ -632,7 +777,7 @@ class BloombergApi(object):
         Args:
             expression: str
         """
-        if not self.session.openService("//blp/bqlsvc"):
+        if not self._open_service("//blp/bqlsvc"):
             return "Failed to open //blp/bqlsvc"
 
         svc = self.session.getService("//blp/bqlsvc")
@@ -665,8 +810,12 @@ class BloombergApi(object):
                 response["ID"] = last_result["idColumn"].get("values", [])
             return response
         except Exception as e:
+            self._mark_invalidated()
             logger.exception("Error while executing BQL query")
             raise ConnectionError("Failed to execute BQL query") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
 
 
 class ApiBB(BloombergApi):
@@ -850,6 +999,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_historical_data(members_list, fields, start_date, end_date, **kwargs)
         return data
 
@@ -864,6 +1014,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_field_data(members_list, flds, **kwargs)
         return data
 
@@ -881,6 +1032,7 @@ class ApiBB(BloombergApi):
         members_list = list(
             map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
         )
+        self.start()
         data = super().get_bulk_data(members_list, flds, **kwargs)
         return data
 

@@ -6,6 +6,7 @@ import app as app_module
 import pytest
 from flask.testing import FlaskClient
 from session_pool import SessionPool
+from utils import resolve_pool_settings
 
 
 class FakeApiBB:
@@ -499,6 +500,38 @@ def test_index_intraday_releases_lookup_lease_before_blocked_fanout(
     assert not thread.is_alive()
     assert result == {"status": 200, "json": {"method": method}}
     assert FakeApiBB.instances[1].closed is True
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/getIndexBar?eventTypes=TRADE", "/getIndexTick?eventTypes=TRADE"],
+)
+def test_index_intraday_missing_indices_rejected_before_checkout(
+    client: FlaskClient, path: str
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.get_json() == "Please provide index(es)!"
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+
+
+def test_above_timeout_wait_fallback_exhaustion_uses_connection_error_path(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _size, fallback = resolve_pool_settings(
+        {"BLOOMBERG_SYNC_POOL_WAIT_SECONDS": str(threading.TIMEOUT_MAX * 2)}
+    )
+    assert fallback == 1.0
+    pool = SessionPool(app_module._create_pooled_api, size=1, wait_seconds=fallback)
+    monkeypatch.setattr(app_module, "session_pool", pool)
+    with pool.acquire():
+        response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 200
+    assert "pool exhausted" in str(response.get_json())
+    assert len(FakeApiBB.instances) == 1
     pool.shutdown()
 
 

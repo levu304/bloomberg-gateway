@@ -22,3 +22,9 @@
 
 - [x] 4.1 Rerun the repo's existing fake-backed quality gates, including the receive-safety regressions in 1.2. Verify repeated mixed route traffic maintains the configured synchronous cap, never reuses a poisoned session, and quarantines slots when a native stop returns `False`.
 - [x] 4.2 Before enabling in production, record authorized terminal measurements for cold/warm latency, checkout saturation, simultaneous session headroom, native stop behavior, and orderly shutdown. Use results to confirm defaults or document a deployment override and rollback trigger.
+
+## 5. PR #67 review follow-ups
+
+- [x] 5.1 Reject lease handoff when shutdown closes the pool during native creation. Test with a blocked factory and start shutdown before unblocking it. Verify no lease or request escapes, confirmed stop frees the reservation, and a false return or exception quarantines the slot. Retain active-lease shutdown coverage.
+- [x] 5.2 Restore missing-`indices` validation before checkout for `/getIndexBar` and `/getIndexTick`. Test both routes for the exact existing JSON error, with no checkout or fan-out.
+- [x] 5.3 Reject wait settings above `threading.TIMEOUT_MAX`. Test that the limit is accepted, an above-limit value falls back to one second, and checkout exhaustion with the fallback takes the existing connection-error path. Rerun the fake-backed quality gates after 5.1-5.3 are implemented.

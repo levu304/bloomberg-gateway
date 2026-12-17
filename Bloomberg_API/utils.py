@@ -1,4 +1,5 @@
 import math
+import threading
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Optional
 
@@ -26,7 +27,7 @@ def resolve_pool_settings(config: Mapping[str, Any]) -> tuple[int, float]:
     try:
         if not isinstance(raw_wait, bool):
             parsed_wait = float(str(raw_wait).strip())
-            if math.isfinite(parsed_wait) and parsed_wait > 0:
+            if math.isfinite(parsed_wait) and 0 < parsed_wait <= threading.TIMEOUT_MAX:
                 wait = parsed_wait
     except (TypeError, ValueError):
         pass

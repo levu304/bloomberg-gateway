@@ -192,6 +192,54 @@ def test_pool_quarantines_slot_when_stop_cannot_be_confirmed() -> None:
     pool.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("close_kwargs", "expected_slots", "expected_quarantined"),
+    [
+        ({"close_ok": True}, 0, 0),
+        ({"close_ok": False}, 1, 1),
+        ({"close_raises": True}, 1, 1),
+    ],
+)
+def test_pool_shutdown_during_creation_rejects_lease_handoff(
+    close_kwargs: dict[str, Any], expected_slots: int, expected_quarantined: int
+) -> None:
+    entered = threading.Event()
+    unblock = threading.Event()
+    created: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        entered.set()
+        assert unblock.wait(timeout=5)
+        api = FakeApi(**close_kwargs)
+        created.append(api)
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    errors: list[BaseException] = []
+    leases: list[Any] = []
+
+    def acquire() -> None:
+        try:
+            leases.append(pool.acquire())
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    assert entered.wait(timeout=5)
+    pool.shutdown()
+    unblock.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert leases == []
+    assert [type(e) for e in errors] == [ConnectionError]
+    assert "shut down" in str(errors[0])
+    assert len(created) == 1
+    assert created[0].close_calls == 1
+    assert pool.slots_used == expected_slots
+    assert pool.quarantined_count == expected_quarantined
+
+
 def test_pool_quarantines_when_close_raises() -> None:
     made: list[FakeApi] = []
 
@@ -237,6 +285,14 @@ def test_pool_quarantines_when_close_raises() -> None:
         (
             {"BLOOMBERG_SYNC_POOL_SIZE": "5", "BLOOMBERG_SYNC_POOL_WAIT_SECONDS": "nan"},
             (5, 1.0),
+        ),
+        (
+            {"BLOOMBERG_SYNC_POOL_WAIT_SECONDS": str(threading.TIMEOUT_MAX)},
+            (2, float(threading.TIMEOUT_MAX)),
+        ),
+        (
+            {"BLOOMBERG_SYNC_POOL_WAIT_SECONDS": str(threading.TIMEOUT_MAX * 2)},
+            (2, 1.0),
         ),
     ],
 )

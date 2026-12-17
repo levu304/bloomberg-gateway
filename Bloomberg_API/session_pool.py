@@ -127,6 +127,21 @@ class SessionPool:
                     )
                 self._cond.notify_all()
             raise
+        with self._cond:
+            closed = self._closed
+        if closed:
+            ok = _close(api)
+            with self._cond:
+                if ok:
+                    self._slots_used -= 1
+                else:
+                    self._quarantined += 1
+                    logger.error(
+                        "Bloomberg session slot quarantined after unconfirmed stop; "
+                        "restart required to recover capacity"
+                    )
+                self._cond.notify_all()
+            raise ConnectionError("Bloomberg session pool is shut down")
         return Lease(self, api)
 
     def _release(self, lease: Lease) -> None:

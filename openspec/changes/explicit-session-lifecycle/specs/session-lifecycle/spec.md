@@ -28,6 +28,10 @@ The gateway SHALL default to two synchronous session slots per process and a one
 - **WHEN** either setting is missing or invalid
 - **THEN** the gateway uses that setting's default without failing startup
 
+#### Scenario: Checkout wait exceeds the platform limit
+- **WHEN** the configured checkout wait exceeds the platform's maximum supported condition wait
+- **THEN** the gateway uses the one-second default and an exhausted checkout follows the existing connection-error path
+
 ### Requirement: Abandoned requests cannot contaminate later calls
 After an incomplete receive or a session failure that leaves reuse uncertain, the gateway SHALL invalidate and attempt to stop the session before any later send on that session. It SHALL preserve existing response and error behavior for the call that detects the failure, including field or bulk results collected before a receive timeout.
 
@@ -56,6 +60,10 @@ Direct tick and bar fetches SHALL NOT acquire a synchronous pool slot. Index tic
 - **WHEN** index membership lookup completes and per-ticker work is still running
 - **THEN** the synchronous lookup slot is available to other callers
 
+#### Scenario: Index intraday request omits indices
+- **WHEN** `/getIndexBar` or `/getIndexTick` receives no `indices` values
+- **THEN** the route returns the existing JSON string `Please provide index(es)!` without attempting checkout or starting intraday work
+
 #### Scenario: Released lookup wrapper is not reused by fan-out
 - **WHEN** index membership lookup completes and intraday fan-out starts
 - **THEN** the pooled wrapper remains available for other checkouts and fan-out does not depend on that wrapper staying idle or healthy
@@ -66,6 +74,11 @@ The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessi
 #### Scenario: Shutdown overlaps an active lease
 - **WHEN** shutdown starts with one idle session and one active lease
 - **THEN** the idle session stops, new checkout fails, and the active session stops when returned
+
+#### Scenario: Shutdown precedes lease handoff during session creation
+- **WHEN** shutdown closes the pool after a slot is reserved but before the newly created session is handed off
+- **THEN** checkout fails with a connection error without issuing a request or returning a lease
+- **AND** the pool stops the new session, frees the reservation only after confirmed stop, and quarantines the slot otherwise
 
 #### Scenario: Stop cannot be confirmed
 - **WHEN** stopping a discarded session raises or returns false

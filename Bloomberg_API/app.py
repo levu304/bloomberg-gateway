@@ -300,6 +300,8 @@ async def get_bar_data_by_index() -> Response:
     tz = request.args.get("tz", default="Asia/Ho_Chi_Minh", type=str)
     duration = request.args.get("duration", default=140, type=int)
 
+    if not indices:
+        return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
             members = api.getIndexMembers(indices)
@@ -333,6 +335,8 @@ async def get_tick_data_by_index() -> Response:
     tz = request.args.get("tz", default="Asia/Ho_Chi_Minh", type=str)
     duration = request.args.get("duration", default=140, type=int)
 
+    if not indices:
+        return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
             members = api.getIndexMembers(indices)

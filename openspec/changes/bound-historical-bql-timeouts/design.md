@@ -85,7 +85,7 @@ On `REQUEST_STATUS`, inspect messages for `REQUEST_FAILURE` (as `field_search` d
 Timeout expiry, non-progress expiry, and request failure all stop the session and set `_started = False` before raising, guarded so a stop exception is logged and never masks the `ConnectionError`. Success path does not stop (session stays reusable; `ApiBB` forwarders already `start()` per call).
 
 - Why: stop discards the abandoned request's queued events, preventing contamination of a later call (spec requirement). Guarded stop logs mirror `field_search` in `blp1.py`.
-- Review amendment: the abort is reasoned. Timeout-bound, non-progress-bound, and request-failure terminations log distinct causes, and the `REQUEST_FAILURE` message is logged before aborting. The initial single shared "timed out" abort message mislabeled failures in operator logs (the wrapper's `logger.exception` shows the chained cause) and dropped the failure reason. Route-facing wrapper messages are unchanged (Decision 2).
+- Review amendment: the abort is reasoned. Timeout-bound, non-progress-bound, and request-failure terminations log distinct causes, and the `REQUEST_FAILURE` message is logged before aborting, formatted with `%r` so server-echoed newlines or content cannot forge log records. The initial single shared "timed out" abort message mislabeled failures in operator logs (the wrapper's `logger.exception` shows the chained cause) and dropped the failure reason. Route-facing wrapper messages are unchanged (Decision 2).
 - Alternative considered: no stop (`rec_events` silent break leaves events queued). Rejected: later call could consume stale `RESPONSE` as its own.
 - Alternative considered: `finally`-stop on every exit. Rejected: tears down the session on success too, changing reuse/performance behavior beyond this change.
 
@@ -111,6 +111,7 @@ Extract the loop mechanics — `nextEvent(timeout=500)`, cumulative `TIMEOUT` co
 - [`REQUEST_FAILURE` semantics change observable behavior] -> No reachable success path exists today under that event; routes already render `ConnectionError`. Flagged as BREAKING in proposal.
 - [Session stop on a shared instance surprises direct `BloombergApi` callers who do not call `start()`] -> All in-repo callers go through `ApiBB` wrappers or construct per-request instances; `_started = False` makes `start()` restart explicit. Direct callers in tests use `ApiBB` for reuse scenarios (field-search precedent).
 - [Shared-helper indirection obscures per-loop parsing] -> Callback contract is narrow (messages in, parsed-result count out); parsing stays in each method. Existing success-path, termination, and later-call tests pin behavior across the refactor; `pyscn` gate (task 4.3) proves the complexity/length goal.
+- [Echoed `REQUEST_FAILURE` detail contains newlines or large payload] -> Logged with `%r` formatting in the single helper implementation (Decision 6 amendment), escaping newlines so echoed content cannot forge log records; applies to both loops.
 
 ## Migration Plan
 

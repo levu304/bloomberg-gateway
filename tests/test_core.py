@@ -1596,9 +1596,7 @@ def test_historical_partial_response_resets_non_progress_count(
 def test_historical_content_free_partials_raise_at_non_progress_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events = [
-        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage()]) for _ in range(25)
-    ]
+    events = [ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage()]) for _ in range(25)]
     events.append(_historical_response_event())
     session = ScriptedSession(events)
     api = _make_api(monkeypatch, session)
@@ -1611,9 +1609,7 @@ def test_historical_content_free_partials_raise_at_non_progress_bound(
 def test_historical_abort_causes_are_logged_distinctly(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    timeout_session = ScriptedSession(
-        [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
-    )
+    timeout_session = ScriptedSession([ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)])
     timeout_api = _make_api(monkeypatch, timeout_session)
     with (
         caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
@@ -1841,9 +1837,7 @@ def test_bql_partial_response_resets_non_progress_count(
 def test_bql_content_free_partials_raise_at_non_progress_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events = [
-        ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_bql_message({})]) for _ in range(25)
-    ]
+    events = [ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_bql_message({})]) for _ in range(25)]
     events.append(_bql_response_event())
     session = ScriptedSession(events)
     api = _make_api(monkeypatch, session)
@@ -1921,6 +1915,30 @@ def test_bql_stop_failure_does_not_mask_timeout_error(
     assert stop_records[0].levelno == logging.ERROR
     assert stop_records[0].exc_info is not None
     assert stop_records[0].exc_info[0] is RuntimeError
+
+
+def test_bql_request_failure_logs_failure_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.REQUEST_STATUS,
+                [ScriptedMessage(message_type="RequestFailure", py_value="invalid field XYZ")],
+            ),
+            _bql_response_event(),
+        ]
+    )
+    api = _make_api(monkeypatch, session)
+    with (
+        caplog.at_level(logging.ERROR, logger=blp1_module.logger.name),
+        pytest.raises(ConnectionError, match="Failed to execute BQL query"),
+    ):
+        api.get_bql_data(expression="get(id)")
+    failure_records = [r for r in caplog.records if "invalid field XYZ" in r.getMessage()]
+    assert len(failure_records) == 1
+    assert failure_records[0].levelno == logging.ERROR
+    assert session.stop_calls == 1
 
 
 # --- ApiBB wrapper forwarding ---------------------------------------------------

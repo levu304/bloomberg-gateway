@@ -104,7 +104,7 @@ class BloombergApi(object):
                         detail = failure.toPy()
                     except Exception:
                         detail = "<unprintable REQUEST_FAILURE message>"
-                    logger.error("%s failure: %s", request_label, detail)
+                    logger.error("%s failure: %r", request_label, detail)
                     _abort("REQUEST_FAILURE from Bloomberg")
                 non_progress_counts += 1
                 if non_progress_counts > 20:
@@ -448,9 +448,7 @@ class BloombergApi(object):
                         for field in fields:
                             if f.hasElement(blpapi.Name(field)):
                                 try:
-                                    row[field] = f.getElement(
-                                        blpapi.Name(field)
-                                    ).getValueAsString()
+                                    row[field] = f.getElement(blpapi.Name(field)).getValueAsString()
                                 except Exception:
                                     # Fall back to generic string of value
                                     row[field] = str(f.getElement(blpapi.Name(field)).getValue())

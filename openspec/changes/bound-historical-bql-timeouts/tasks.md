@@ -21,6 +21,11 @@
 - [x] 4.2 Add tests in `tests/test_core.py`: partial-resets-non-progress for historical and BQL (mirror `test_field_search_partial_response_resets_non_progress_count`); content-free-partial streams raise at the bound (both methods); BQL parity with historical — cumulative timeouts across partials, `RESPONSE` exactly at bound, later-call isolation after stop, stop-failure non-masking; abort-cause log assertions (distinct timeout / non-progress / failure records, failure message logged). Verify: `pytest tests/test_core.py -k "historical or bql"` passes.
 - [x] 4.3 Run full gates: `pytest` (all pass), `ruff check`, `pyscn check` as in 4.1, and `openspec validate bound-historical-bql-timeouts --type change` valid. Verify: every gate exit code 0.
 
+## 5. Review round 2 follow-up: format gate, log escaping, BQL log test
+
+- [x] 5.1 Run `ruff format` on `Bloomberg_API/blp1.py` and `tests/test_core.py` (CI format deviations introduced by the helper extraction); change the `REQUEST_FAILURE` detail log line in `_consume_bounded_events` from `%s` to `%r` formatting; add `test_bql_request_failure_logs_failure_message` in `tests/test_core.py` mirroring the historical failure-logging test. Verify: `uv run ruff format --check .` clean.
+- [x] 5.2 Re-run full gates including `ruff format --check` (task 4.3 ran `ruff check` lint only, which missed the format step): `pytest` all pass, `ruff check`, `ruff format --check`, `pyscn check` as in 4.1, `openspec validate bound-historical-bql-timeouts --type change` valid, PR checks green. Verify: every gate exit code 0.
+
 ## Workflow follow-up
 
 - Sync delta specs to main specs (`openspec sync`) before archiving, per project archive guidance in `openspec/config.yaml`.

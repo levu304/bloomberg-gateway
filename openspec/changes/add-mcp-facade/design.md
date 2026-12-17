@@ -1,0 +1,145 @@
+# Design
+
+## Context
+
+See proposal.md for motivation. Current state, verified in code:
+
+- `Bloomberg_API/app.py` — Flask routes; creates the process pool at module level (`SessionPool(_create_pooled_api, size=_pool_size, wait_seconds=_pool_wait_seconds)`, env `BLOOMBERG_SYNC_POOL_SIZE`/`BLOOMBERG_SYNC_POOL_WAIT_SECONDS`, defaults 2 / 1s). Synchronous routes materialize results inside `with session_pool.acquire() as api:` and release before `jsonify`.
+- `Bloomberg_API/blp1.py` — `BloombergApi` holds one native session (services opened lazily: `//blp/refdata`, `//blp/apiflds`, `//blp/bqlsvc`, `//blp/mktdata`); `ApiBB` wrapper adds `start()` per call. Sync readers consume bounded events and invalidate on failure (session-lifecycle spec). No `FieldInfoRequest` reader exists; `field_search` uses `FieldSearchRequest` on `//blp/apiflds` with `returnFieldDocumentation=False`.
+- `Bloomberg_API/overrides.py` — validators `validate_tickers`, `validate_fields`, `validate_event_types`, `validate_refdata_keys`, `validate_intraday_keys`, `validate_intraday_window`, `parse_int_param`.
+- Intraday routes do NOT use the pool: they construct a transient `ApiBB()`, `await get_bar_data/get_tick_data`, and `close()` in `finally` (index variants release the membership lease first, then fan out on a transient wrapper).
+- Tests inject a fake `blpapi` (`tests/conftest.py`, `ENV=test`); coverage is measured on the terminal-independent surface with a 70% floor.
+
+Upstream Bloomberg-MCP (design reference only, no code vendored): FastMCP tools with Pydantic inputs, `response_format` markdown/JSON, transports stdio/streamable-http/sse, optional Bearer key on HTTP, singleton `BloombergSession`, TTL cache, circuit breaker.
+
+Diagram style: lightweight C4-inspired ASCII (container + component only), matching archived designs in this repo. Assumption recorded: full C4 rigor and Mermaid format were not requested; diagrams below cover the boundary questions this change turns on.
+
+### Container view
+
+```text
++------------------+     MCP (stdio / streamable-http)     +---------------------------+
+| LLM client       | ------------------------------------> | MCP server process (NEW)  |
+| (IDE / agent)    | <------------------------------------ | Bloomberg_API/mcp_server.py |
++------------------+                                       +-------------+-------------+
+                                                                       | in-process calls
++------------------+     GET routes (unchanged)                      v
+| Flask clients    | ------------------> +------------------+   +---------------------------+
++------------------+                     | Flask process    |   | ApiBB + SessionPool       |
+                                         | app.py (Waitress)|   | blp1.py / session_pool.py |
+                                         +------------------+   +-------------+-------------+
+                                                                              |
+                                                                              v
+                                                              Bloomberg Terminal via blpapi
+                                                              localhost:8194 / host.docker.internal
+```
+
+### Component view (inside the MCP container)
+
+```text
+Transport (stdio default | streamable-http + optional Bearer middleware)
+    |
+    v
+Tool handlers (mcp_tools.py) -- typed inputs --> overrides.py validators
+    |                                                    |
+    | sync tools: pool lease -> ApiBB call -> release    | (reject before send)
+    | intraday:   transient ApiBB -> await -> close()
+    | universe:   lease for members, release, then optional field call
+    v
+Result formatter -- JSON (default) | markdown table (opt-in, capped, visible truncation)
+    |
+    v
+Structured tool result / structured tool error (validation | connection | upstream)
+```
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Expose the nine tier-1 tools with upstream-compatible names and parameter meanings, delegated to existing `ApiBB` operations.
+- Preserve every existing guarantee: pooled exclusive sync sessions, bounded reads/timeouts, validator bounds, lease-before-serialization.
+- Keep Flask process and routes byte-for-byte behaviorally unchanged.
+
+**Non-Goals:**
+
+- Vendoring, forking, or running upstream Bloomberg-MCP code (including its singleton session, cache, and circuit breaker).
+- Tier-2 tools (technical analysis `//blp/tasvc`, security search `//blp/instruments`, BEQS screening/dynamic screening, estimates, ownership, supply chain, calendars, saved screens) — follow-up change(s) with their own `ApiBB` handlers.
+- Response caching and circuit breaking in v1.
+- SSE transport; public/non-loopback deployment guidance beyond the API-key gate.
+
+## Decisions
+
+### D1. Separate MCP entrypoint process, shared packages
+
+New `Bloomberg_API/mcp_server.py` (server assembly, transport/auth selection, `main()`) and `Bloomberg_API/mcp_tools.py` (tool handlers + input models + formatter), sibling bare imports matching `app.py` style. Own `SessionPool` instance per MCP process, built with the same env names/defaults as Flask (settings resolution shared, not duplicated, so the two processes cannot drift).
+
+Alternatives: HTTP hop from MCP tools to the Flask routes (rejected: double serialization, GET encoding of large params, inherits `jsonify(str)` 200-error bodies, extra failure surface); embedding MCP in the Flask process (rejected: lifecycle/port conflicts, Waitress threads vs MCP event loop); vendoring upstream (rejected in proposal: discards pool/timeout/validation hardening).
+
+### D2. Handlers call `ApiBB` directly; sync under lease, intraday transient
+
+Sync tools: `with pool.acquire() as api:` materialize the result, release, then format — same invariant as routes. Intraday tools mirror routes exactly: transient `ApiBB()`, `await`, `close()` in `finally`; the pool never covers intraday callback sessions. `bloomberg_get_universe`: lease only for `getIndexMembers`, release, then (if fields requested) a fresh lease for `get_field_data` on members — never fan out on a released pooled wrapper.
+
+Blocking sync `blpapi` calls run off the MCP event-loop thread (worker thread) so a slow terminal call does not stall the MCP server; intraday handlers await natively.
+
+Alternative: pooled intraday (rejected: callback sessions in `async_handler.py` are per-fetch by design; pooling them changes the hazard model the lifecycle spec was written against).
+
+### D3. Two-layer input validation
+
+Pydantic models per tool (`str_strip_whitespace`, extra fields forbidden, documented fields with bounds expressed in the schema) for MCP-schema quality, then the existing `overrides.py` validators for the gateway's cap/allowlist/window rules (`interval`/`duration` via `parse_int_param` + `validate_intraday_window`). Validators remain the single source of bounds; schemas must not invent weaker limits. Unknown/extra parameters are rejected, never forwarded as overrides.
+
+Alternative: validators only, untyped parameters (rejected: poor MCP tool schemas hurt LLM callers, which is the point of the facade).
+
+### D4. JSON default, capped markdown opt-in
+
+Default `response_format="json"`: rows passed through unchanged (list-of-dicts; `DataFrame` results converted to records). Opt-in `"markdown"`: table built from row keys, capped by `MCP_MAX_ROWS` (default 100) and `MCP_MAX_CHARS` (default 20000), env-overridable with fallback to defaults; over-cap output carries a visible truncation notice with the total row count. Formatting always happens after lease release.
+
+Alternative: upstream markdown default (rejected: lossy for programmatic clients; truncation must be opt-in-visible, JSON lossless).
+
+### D5. No cache, no circuit breaker in v1
+
+Upstream TTL cache (30s prices … 24h static) and breaker serve its singleton session; here they would layer stale-data semantics on top of pooled semantics with no spec coverage. Deferred to a follow-up change with its own stale/error contract.
+
+Alternative: port `core/cache.py`/`circuit_breaker.py` (rejected for v1: undeclared staleness behavior, key design assumes its request-builder layer).
+
+### D6. Transport: stdio default, streamable-http opt-in
+
+`MCP_TRANSPORT=stdio|streamable-http` (default `stdio`), CLI `--http`/`--stdio` override (upstream parity), `MCP_HOST` default `127.0.0.1`, `MCP_PORT` default `8080` (invalid → default, no startup failure). HTTP served via the pinned `mcp` package's streamable-http ASGI app under `uvicorn`; pin floor `mcp>=1.18` (first with `streamable_http_app`) and targets `<2`, verified against the lock at implementation time.
+
+Alternative: stdio-only (rejected: remote/team LLM clients need HTTP; the loopback+key gate makes HTTP safe by default); SSE (rejected: superseded by streamable-http upstream).
+
+### D7. HTTP authentication gate
+
+When `MCP_API_KEY` is set, HTTP requests require `Authorization: Bearer <key>` (constant-time compare), enforced by ASGI middleware in front of the MCP app; rejected requests never reach tool execution. Non-loopback `MCP_HOST` with no key set refuses startup. Loopback without a key starts (local trust, same as stdio) and logs a warning.
+
+Alternative: rely on network isolation only (rejected: the gateway's Flask side is LAN-trusted by deployment convention, but MCP HTTP is a new, agent-facing surface; upstream's own middleware sets the precedent).
+
+### D8. Error classification at the tool boundary
+
+`ValueError` from validators/`ApiBB` guards → validation tool error naming the parameter. `ConnectionError` (pool exhausted, session failure) → connection tool error. Known `ApiBB` failure-string returns (`"Failed to open //blp/..."`) → upstream tool error, never data. Tool errors are MCP tool results with `isError`/error content, not exceptions escaping the handler and not Flask-style 200 bodies.
+
+Alternative: surface raw exceptions (rejected: leaks stack/internal detail to clients, inconsistent shapes).
+
+### D9. `field_info` is the only new `ApiBB` operation
+
+`bloomberg_get_field_info` needs field documentation, which `field_search` disables (`returnFieldDocumentation=False`). Add one method to `BloombergApi` following the existing reader pattern: open `//blp/apiflds`, send `FieldInfoRequest` for the requested field ids, consume via the same bounded-event/invalidate-on-failure discipline as neighboring readers, tests driven by scripted fake events. First implementation task is a spike verifying the `FieldInfoRequest` element names against the installed `blpapi==3.26.11.1` package (examples/stubs), before the tool is coded.
+
+Alternative: approximate field-info from `field_search` matches (rejected: returns different data than the tool name promises; silent semantic drift).
+
+## Risks / Trade-offs
+
+- [Each MCP process adds its own pool (default 2 sessions) to the host terminal] → Reuse existing pool env vars so operators can size down (`BLOOMBERG_SYNC_POOL_SIZE=1`); README session-count caveat applies to both processes; re-measure session headroom on the authorized terminal before production enablement.
+- [Blocking sync calls stall the MCP event loop] → Sync calls run on worker threads (D2); only intraday awaits on the loop.
+- [`mcp` SDK streamable-http API changed across 1.8→1.18] → Pin `mcp>=1.18,<2`, lock, and verify `streamable_http_app`/`run(transport=...)` surface in the first implementation task before transport code is written.
+- [HTTP transport exposes terminal data beyond LAN convention] → Loopback default, startup refusal for non-loopback without key, Bearer middleware (D7); stdio remains the zero-network default.
+- [`FieldInfoRequest` shape unverified against blpapi 3.26] → Spike task gates the tool; fake-event tests pin reader behavior regardless of live-terminal availability (D9).
+- [Markdown truncation could hide data from an agent] → JSON default, visible truncation notice with totals, configurable caps (D4).
+- [Two processes resolving pool settings independently could drift] → One shared settings resolution used by both entrypoints (D1).
+
+## Migration Plan
+
+No data migration; Flask service untouched. Rollout: (1) add dependencies and MCP modules behind the new entrypoint only; (2) validate with a local stdio MCP client against the fake-`blpapi` test suite, then against an authorized terminal in a spike session; (3) enable HTTP only on loopback (or with key) per deployment need. Rollback: stop/remove the MCP entrypoint and its dependencies — Flask routes, pool, and terminal wiring are unchanged, so rollback is process removal, not a code revert of existing behavior. Production data-route enablement still requires the README workflow-approval measurement gate.
+
+## Open Questions
+
+- Exact extra settings beyond `MCP_MAX_ROWS`/`MCP_MAX_CHARS` (none planned) and the pinned `mcp` upper-bound verification — resolvable during implementation without spec changes.
+- FastMCP host-header/DNS-rebinding protection defaults in the pinned version when binding non-loopback — resolve in the transport spike; the spec's auth/key requirements are unaffected either way.
+- Whether tier-2 tools should land as one follow-up change or per-service changes (likely per-service: tasvc, instruments, BEQS, calendars) — deferrable until tier-1 is measured on a real terminal.

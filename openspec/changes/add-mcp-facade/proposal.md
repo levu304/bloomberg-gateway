@@ -1,0 +1,33 @@
+# Proposal
+
+## Why
+
+LLM clients speak MCP, not this gateway's Flask GET routes, so Bloomberg data is inaccessible to them without hand-rolled HTTP calls per query. The upstream Bloomberg-MCP server (QmQsun fork) defines a useful 18-tool surface, but its singleton session, cache, and circuit breaker would discard this gateway's hardened session pooling, bounded timeouts, and input validation. Add an MCP facade over the existing `ApiBB` layer instead: same terminal calls, same guarantees, MCP-shaped surface.
+
+## What Changes
+
+- Add a new MCP server entrypoint in `Bloomberg_API` that registers tools delegating to the existing `ApiBB` methods through `session_pool` leases. No Flask route changes.
+- Tier-1 tool surface mirroring upstream tool names/semantics (not vendored code): `bloomberg_get_reference_data`, `bloomberg_get_historical_data`, `bloomberg_get_bulk_data`, `bloomberg_get_intraday_bars`, `bloomberg_get_intraday_ticks`, `bloomberg_run_bql`, `bloomberg_search_fields`, `bloomberg_get_field_info`, `bloomberg_get_universe`.
+- Transports: `stdio` by default; `streamable-http` only when explicitly selected, loopback by default, Bearer-key auth required for non-loopback bind.
+- Tool inputs validated with the existing `overrides.py` validators plus typed tool parameters; invalid input fails before any Bloomberg request is sent.
+- Tool results returned as structured JSON by default, with opt-in markdown formatting and an explicit, visible truncation cap. Errors returned as structured tool errors, not the Flask routes' `jsonify(str)` bodies.
+- New runtime settings documented in `Bloomberg_API/.env.example`: MCP transport/host/port and API key. Existing `ENV` resolution and session-pool defaults unchanged.
+- Explicitly deferred (raises a follow-up change, not a silent omission): tier-2 upstream tools needing new `ApiBB` handlers or services (`//blp/tasvc` technical analysis, `//blp/instruments` security search, BEQS screening/dynamic screening, estimates/ownership/supply-chain detail, economic/earnings calendars), response caching, and circuit breaker.
+
+## Capabilities
+
+### New Capabilities
+
+- `mcp-server`: MCP tool surface over the existing Bloomberg data layer — tool inventory and parameter contracts, reuse of pooled sessions and input validation, transport selection and HTTP authentication, structured JSON/markdown output with visible truncation, and structured tool-error semantics.
+
+### Modified Capabilities
+
+None. Flask routes, `ENV` resolution, session-pool sizing, and every existing capability's requirements are unchanged; the facade is a new consumer of the same `ApiBB`/`session_pool` boundary, in its own process with its own pool instance (the session-lifecycle spec already scopes pool defaults per serving process).
+
+## Impact
+
+- Code: new `Bloomberg_API/mcp_server.py` (entrypoint) plus tool/formatting module(s) in the same package; no changes to `app.py` routes or `blp1.py` call sites expected.
+- Dependencies: `mcp` and `pydantic` added to the `Bloomberg_API` workspace member (`uvicorn` only needed for HTTP transport, already the upstream choice); `blpapi` sourcing and Python 3.10–3.11 pins unchanged.
+- Config/docs: `.env.example` gains MCP settings; README gains MCP run/client-config notes.
+- Tests: new fake-`blpapi` behavioral tests for tool dispatch, validation-before-send, lease release, error mapping, and truncation; terminal-independent surface coverage rules apply.
+- Terminal: each MCP server process lazily holds its own session pool (default 2 slots), so enabling the facade increases simultaneous Bloomberg sessions on the host terminal; production data routes remain subject to the existing workflow-approval caveat in README.

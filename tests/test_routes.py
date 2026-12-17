@@ -243,7 +243,12 @@ def test_intraday_bad_interval_duration_rejected_before_upstream(
     ("route", "method", "query", "expected"),
     [
         ("/getBar", "get_bar_data", "interval=5&duration=3600", {"interval": 5, "duration": 3600}),
-        ("/getTick", "get_tick_data", "interval=5&duration=3600", {"interval": 5, "duration": 3600}),
+        (
+            "/getTick",
+            "get_tick_data",
+            "interval=5&duration=3600",
+            {"interval": 5, "duration": 3600},
+        ),
         ("/getBar", "get_bar_data", "interval=1", {"interval": 1}),
         ("/getBar", "get_bar_data", "interval=1440", {"interval": 1440}),
         ("/getTick", "get_tick_data", "interval=1", {"interval": 1}),

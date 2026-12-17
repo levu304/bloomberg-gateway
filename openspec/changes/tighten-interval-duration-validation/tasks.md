@@ -13,6 +13,7 @@
 ## 3. Full verification
 
 - [x] 3.1 Run the full test suite (`.venv/bin/python -m pytest -q`) and `openspec validate --change "tighten-interval-duration-validation"`; both pass with no failures.
+- [x] 3.2 Fix review findings on PR #58 (OCR delegate review): wrap E501 lines `Bloomberg_API/overrides.py:177` (103 chars) and `tests/test_routes.py:246` (101 chars); verify `ruff check Bloomberg_API Handle_BB_API tests` passes and CI `quality-gates` is green after push (formatting only, no behavior change).
 
 ## Workflow follow-up
 

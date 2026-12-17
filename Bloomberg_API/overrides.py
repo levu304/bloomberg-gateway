@@ -174,7 +174,9 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
     if "interval" in params:
         interval = parse_int_param(params["interval"], "interval")
         if not 1 <= interval <= MAX_INTERVAL_MINUTES:
-            raise ValueError(f"interval: must be between 1 and {MAX_INTERVAL_MINUTES}, got {interval}")
+            raise ValueError(
+                f"interval: must be between 1 and {MAX_INTERVAL_MINUTES}, got {interval}"
+            )
     if "duration" in params:
         duration = parse_int_param(params["duration"], "duration")
         if duration > MAX_DURATION_SECONDS:

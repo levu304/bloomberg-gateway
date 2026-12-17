@@ -1,18 +1,18 @@
 """MCP facade entrypoint: FastMCP assembly over ``mcp_tools`` handlers.
 
-Stdio by default; streamable-http only when explicitly selected (env
-``MCP_TRANSPORT`` or ``--http``). HTTP binds loopback unless ``MCP_HOST``
-says otherwise, and non-loopback binds require ``MCP_API_KEY`` (Bearer).
+Remote-only: every startup serves streamable-http on ``MCP_HOST`` /
+``MCP_PORT`` (loopback by default). Non-loopback binds require
+``MCP_API_KEY`` (Bearer) and warn that traffic is plaintext HTTP unless a
+TLS-terminating proxy fronts the server.
 """
 
-import argparse
 import asyncio
 import ipaddress
 import logging
 import os
 import secrets
-from collections.abc import Mapping, Sequence
-from typing import Any, Optional, cast
+from collections.abc import Mapping
+from typing import Any, Optional
 
 import mcp_tools
 import uvicorn
@@ -42,16 +42,7 @@ config: Mapping[str, Any] = {**dotenv_values(".env.development"), **os.environ}
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-TRANSPORTS = ("stdio", "streamable-http")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-
-
-def resolve_transport(cfg: Mapping[str, Any], cli_transport: Optional[str] = None) -> str:
-    """Stdio unless streamable-http is explicitly selected; CLI wins over env."""
-    if cli_transport:
-        return cli_transport
-    raw = str(cfg.get("MCP_TRANSPORT") or "stdio").strip().lower()
-    return raw if raw in TRANSPORTS else "stdio"
 
 
 def resolve_host(cfg: Mapping[str, Any]) -> str:
@@ -90,6 +81,23 @@ def ensure_http_bind_allowed(host: str, api_key: str) -> None:
         raise RuntimeError(f"MCP_API_KEY is required to bind HTTP to non-loopback host {host!r}")
 
 
+def log_startup_warnings(host: str, port: int, api_key: str) -> None:
+    """Warn about loopback-no-key serving and non-loopback plaintext HTTP."""
+    if not api_key:
+        if is_loopback_host(host):
+            logger.warning(
+                "Serving MCP over HTTP on loopback %s:%s without MCP_API_KEY", host, port
+            )
+    elif not is_loopback_host(host):
+        logger.warning(
+            "Serving MCP over plaintext HTTP on %s:%s: credentials and data traverse "
+            "unencrypted HTTP unless a TLS-terminating proxy fronts this server "
+            "(or use a trusted private network)",
+            host,
+            port,
+        )
+
+
 class BearerAuthMiddleware:
     """Pure-ASGI Bearer gate: rejected requests never reach the MCP app."""
 
@@ -113,6 +121,7 @@ class BearerAuthMiddleware:
                     "headers": [
                         (b"content-type", b"application/json"),
                         (b"content-length", str(len(body)).encode()),
+                        (b"www-authenticate", b"Bearer"),
                     ],
                 }
             )
@@ -164,7 +173,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
         adjust: Optional[str] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
-        """Historical daily values for `tickers`/`fields` between start and end dates."""
+        """Historical daily `fields` values for `tickers`; dates as yyyymmdd."""
         inp = _build_model(
             lambda: HistoricalDataInput(
                 tickers=tickers,
@@ -300,47 +309,16 @@ def build_server(pool: PoolLike, host: str = DEFAULT_HOST, port: int = DEFAULT_P
     return server
 
 
-def parse_cli_args(argv: Optional[Sequence[str]] = None) -> Optional[str]:
-    parser = argparse.ArgumentParser(prog="mcp_server", description="Bloomberg MCP facade")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "--http",
-        action="store_const",
-        const="streamable-http",
-        dest="transport",
-        help="serve over streamable-http",
-    )
-    group.add_argument(
-        "--stdio",
-        action="store_const",
-        const="stdio",
-        dest="transport",
-        help="serve over stdio (default)",
-    )
-    args = parser.parse_args(argv)
-    return cast(Optional[str], args.transport)
-
-
-def main(argv: Optional[Sequence[str]] = None) -> None:
-    transport = resolve_transport(config, parse_cli_args(argv))
+def main() -> None:
     host = resolve_host(config)
     port = resolve_port(config)
     api_key = resolve_api_key(config)
-    if transport == "streamable-http":
-        ensure_http_bind_allowed(host, api_key)
+    ensure_http_bind_allowed(host, api_key)
+    log_startup_warnings(host, port, api_key)
     pool = create_session_pool(config)
     server = build_server(pool, host=host, port=port)
     try:
-        if transport == "streamable-http":
-            if api_key:
-                uvicorn.run(build_http_app(server, api_key), host=host, port=port)
-            else:
-                logger.warning(
-                    "Serving MCP over HTTP on loopback %s:%s without MCP_API_KEY", host, port
-                )
-                server.run(transport="streamable-http")
-        else:
-            server.run(transport="stdio")
+        uvicorn.run(build_http_app(server, api_key), host=host, port=port)
     finally:
         pool.shutdown()
 

@@ -2231,7 +2231,7 @@ def test_pooled_refresh_stop_failure_stays_quarantined_after_cleanup_confirms(
 
 
 _OPEN_FAILURE_CASES: list[tuple[str, str, Any]] = [
-    ("field_search", "//blp/apiflds", []),
+    ("field_search", "//blp/apiflds", "Failed to open //blp/apiflds"),
     ("get_field_data", "//blp/refdata", "Failed to open //blp/refdata"),
     ("get_bulk_data", "//blp/refdata", "Failed to open //blp/refdata"),
     ("get_historical_data", "//blp/refdata", "Failed to open //blp/refdata"),
@@ -2257,7 +2257,11 @@ def test_service_open_false_invalidates_without_retry(
 ) -> None:
     session = ScriptedSession(open_service_result=False)
     api = _make_api(monkeypatch, session)
-    assert _call_sync_method(api, method) == expected
+    if method == "field_search":
+        with pytest.raises(ConnectionError, match="Failed to open //blp/apiflds"):
+            _call_sync_method(api, method)
+    else:
+        assert _call_sync_method(api, method) == expected
     assert api.invalidated is True
     assert session.open_service_calls == [service]
     assert session.sent_requests == []

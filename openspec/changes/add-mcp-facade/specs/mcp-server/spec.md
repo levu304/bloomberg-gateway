@@ -59,7 +59,7 @@ Synchronous tools SHALL obtain a Bloomberg session through the session pool and 
 
 ### Requirement: Structured JSON output by default
 
-Tool results SHALL default to structured JSON carrying the data rows unchanged. A client MAY request markdown formatting per call; markdown SHALL present the same rows as a table. Format caps SHALL resolve from the same merged runtime configuration (`.env.development` file plus environment) used for transport, host, port, and API-key settings at startup.
+Tool results SHALL default to structured JSON carrying the data rows unchanged. A client MAY request markdown formatting per call; markdown SHALL present the same rows as a table. Format caps SHALL resolve from the same merged runtime configuration (`.env.development` file plus environment) used for host, port, and API-key settings at startup. Markdown header names SHALL escape pipes and newlines exactly like cell values.
 
 #### Scenario: Default JSON returns rows unchanged
 
@@ -73,7 +73,7 @@ Tool results SHALL default to structured JSON carrying the data rows unchanged. 
 
 ### Requirement: Visible truncation in formatted output
 
-Formatted output SHALL be capped at a configured row and character limit. When truncation occurs, the result SHALL state that it was truncated and give the untruncated total; truncation SHALL NOT occur silently.
+Formatted output SHALL be capped at a configured row and character limit. When truncation occurs, the result SHALL state that it was truncated and give the untruncated total; truncation SHALL NOT occur silently. The stated shown-row count SHALL equal the number of data rows actually present in the returned content, including when the character cap triggers truncation.
 
 #### Scenario: Large result truncated visibly
 
@@ -85,9 +85,14 @@ Formatted output SHALL be capped at a configured row and character limit. When t
 - **WHEN** a result is within the cap
 - **THEN** the returned content contains all rows and no truncation notice
 
+#### Scenario: Character-cap truncation count accurate
+
+- **WHEN** a result exceeds the character cap before the row cap
+- **THEN** the truncation notice states the total row count and a shown count equal to the data rows present in the returned content
+
 ### Requirement: Structured tool errors
 
-Failures SHALL be returned as tool errors that distinguish validation failures, connection/pool failures, and upstream Bloomberg failures. Error text SHALL NOT be returned as successful data rows. Upstream failure strings returned by any called operation (including index-member lookup for the universe tool) SHALL surface as connection/upstream tool errors, never as data and never as unclassified exceptions.
+Failures SHALL be returned as tool errors distinguishing validation, connection/pool, and upstream Bloomberg failures. Error text SHALL NOT be returned as successful data rows. Upstream failure strings from any called operation (including index-member lookup) SHALL surface as connection/upstream tool errors, never as data or unclassified exceptions. A field-search service-open failure SHALL surface the same way, never as an empty successful result.
 
 #### Scenario: Validation error shape
 
@@ -103,27 +108,50 @@ Failures SHALL be returned as tool errors that distinguish validation failures, 
 - **WHEN** the universe tool's index-member lookup returns an upstream failure string
 - **THEN** the tool error identifies a connection/upstream failure and contains no data rows
 
-### Requirement: Transport defaults to stdio
+#### Scenario: Field search service-open failure
+- **WHEN** `bloomberg_search_fields` cannot open the `//blp/apiflds` service
+- **THEN** the tool error identifies a connection/upstream failure and contains no data rows, instead of an empty successful result
 
-The server SHALL use stdio transport unless streamable-http transport is explicitly selected. Unselected HTTP transport SHALL NOT open a network listener.
+### Requirement: Bounded, cleanup-safe intraday execution
 
-#### Scenario: Default startup is stdio
+Intraday tools SHALL run through transient `ApiBB` instances with concurrent execution bounded to two transient sessions; calls beyond the bound SHALL wait rather than construct additional sessions. Transient cleanup SHALL run on success and error paths, and a cleanup failure SHALL NOT mask returned data or the original classified error.
 
-- **WHEN** the server starts with no transport selection
-- **THEN** it serves MCP over stdio and opens no HTTP listener
+#### Scenario: Intraday concurrency bounded
 
-#### Scenario: Explicit HTTP selection
+- **WHEN** more intraday tool calls run concurrently than the bound
+- **THEN** no more than two transient sessions exist at once and excess calls wait
 
-- **WHEN** streamable-http is explicitly selected
-- **THEN** it serves MCP over HTTP on the configured host and port
+#### Scenario: Cleanup failure does not mask success
+
+- **WHEN** an intraday call succeeds but transient cleanup raises
+- **THEN** the client receives the successful data
+
+#### Scenario: Cleanup failure does not mask error
+
+- **WHEN** an intraday call fails and transient cleanup also raises
+- **THEN** the client receives the original classified tool error
+
+### Requirement: Remote-only streamable-http transport
+
+The server SHALL serve MCP exclusively over streamable-http on the configured host and port at every startup. It SHALL NOT serve stdio or SSE transport, and no transport-selection setting SHALL change this.
+
+#### Scenario: Default startup serves HTTP
+
+- **WHEN** the server starts with no host or port configuration
+- **THEN** it serves MCP over streamable-http on the default loopback host and port, with an HTTP listener open
+
+#### Scenario: Configured bind used
+
+- **WHEN** `MCP_HOST` and `MCP_PORT` are configured
+- **THEN** the server serves streamable-http on that host and port
 
 ### Requirement: HTTP bind safety and authentication
 
-The server SHALL require `MCP_API_KEY` to be set before binding HTTP to a non-loopback host, and SHALL refuse startup otherwise. When a key is set, HTTP requests without a valid Bearer token SHALL be rejected. The token comparison SHALL be byte-safe: malformed or non-ASCII `Authorization` values SHALL be rejected as unauthenticated, never as server errors.
+The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and SHALL refuse startup otherwise. When a key is set, requests without a valid Bearer token SHALL be rejected with a `WWW-Authenticate: Bearer` header. Token comparison SHALL be byte-safe: malformed or non-ASCII values SHALL be rejected as unauthenticated, never as server errors. Non-loopback startup SHALL log a plaintext-traffic warning.
 
 #### Scenario: Non-loopback bind without key refused
 
-- **WHEN** HTTP transport is selected with a non-loopback host and no API key is set
+- **WHEN** the server starts with a non-loopback host and no API key is set
 - **THEN** startup fails with an error stating an API key is required
 
 #### Scenario: Unauthenticated HTTP request rejected
@@ -137,17 +165,27 @@ The server SHALL require `MCP_API_KEY` to be set before binding HTTP to a non-lo
 
 #### Scenario: Loopback without key allowed
 
-- **WHEN** HTTP transport is selected on a loopback host with no API key set
+- **WHEN** the server starts on a loopback host with no API key set
 - **THEN** the server starts normally
+
+#### Scenario: Unauthenticated response carries Bearer challenge
+
+- **WHEN** a request is rejected for a missing or invalid Bearer token
+- **THEN** the 401 response includes a `WWW-Authenticate: Bearer` header
+
+#### Scenario: Non-loopback startup warns plaintext
+
+- **WHEN** the server starts on a non-loopback host with an API key set
+- **THEN** the startup log warns that credentials and data traverse plaintext HTTP unless a TLS-terminating proxy fronts the server
 
 ### Requirement: MCP runtime settings documented with safe defaults
 
-All MCP settings (transport, host, port, API key) SHALL be documented in `Bloomberg_API/.env.example` with their defaults. Invalid or missing values SHALL fall back to the documented default without failing startup, except the non-loopback API-key rule above.
+All MCP settings (host, port, API key, format caps) SHALL be documented in `Bloomberg_API/.env.example` with their defaults. There SHALL be no transport-selection setting. Invalid or missing values SHALL fall back to the documented default without failing startup, except the non-loopback API-key rule above.
 
 #### Scenario: Defaults documented
 
 - **WHEN** a developer inspects `Bloomberg_API/.env.example`
-- **THEN** every MCP setting, its recognized values, and its default are documented
+- **THEN** every MCP setting, its recognized values, and its default are documented, and no transport-selection setting is present
 
 #### Scenario: Invalid port falls back
 

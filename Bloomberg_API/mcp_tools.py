@@ -6,6 +6,8 @@ awaited call, ``close()`` in ``finally``). Errors raise ``ToolError`` with a
 ``validation`` / ``connection`` / ``upstream`` classification prefix.
 """
 
+import asyncio
+import logging
 import os
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -32,6 +34,24 @@ ToolOutput = Union[list[Any], dict[str, Any], str]
 UPSTREAM_FAILURE_PREFIX = "Failed to open //blp/"
 DEFAULT_MAX_ROWS = 100
 DEFAULT_MAX_CHARS = 20000
+INTRADAY_CONCURRENCY_LIMIT = 2
+
+logger = logging.getLogger(__name__)
+
+# One semaphore per event loop: a module-level Semaphore would bind to the
+# first loop that waits on it and break when reused under a different loop.
+_intraday_semaphore: Optional[asyncio.Semaphore] = None
+_intraday_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _intraday_slot() -> asyncio.Semaphore:
+    """Semaphore bounding concurrent transient intraday sessions to two."""
+    global _intraday_semaphore, _intraday_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _intraday_semaphore is None or _intraday_semaphore_loop is not loop:
+        _intraday_semaphore = asyncio.Semaphore(INTRADAY_CONCURRENCY_LIMIT)
+        _intraday_semaphore_loop = loop
+    return _intraday_semaphore
 
 
 class PoolLike(Protocol):
@@ -167,20 +187,20 @@ def format_result(
         for key in row:
             if key not in columns:
                 columns.append(key)
-    shown = rows[:max_rows]
     lines = [
-        "| " + " | ".join(columns) + " |",
+        "| " + " | ".join(_cell(col) for col in columns) + " |",
         "| " + " | ".join("---" for _ in columns) + " |",
     ]
-    for row in shown:
-        lines.append("| " + " | ".join(_cell(row.get(col)) for col in columns) + " |")
     text = "\n".join(lines)
-    truncated = len(rows) > len(shown)
-    if len(text) > max_chars:
-        text = text[:max_chars]
-        truncated = True
-    if truncated:
-        text += f"\n\nTruncated: showing {len(shown)} of {len(rows)} rows."
+    included = 0
+    for row in rows[:max_rows]:
+        line = "| " + " | ".join(_cell(row.get(col)) for col in columns) + " |"
+        if len(text) + 1 + len(line) > max_chars:
+            break
+        text += "\n" + line
+        included += 1
+    if included < len(rows):
+        text += f"\n\nTruncated: showing {included} of {len(rows)} rows."
     return text
 
 
@@ -362,15 +382,19 @@ async def _intraday(
         from blp1 import ApiBB
 
         api_factory = ApiBB
-    api = api_factory()
-    try:
-        data = await call(api)
-    except ValueError as e:
-        raise ToolError(f"validation error: {e}") from e
-    except ConnectionError as e:
-        raise ToolError(f"connection error: {e}") from e
-    finally:
-        api.close()
+    async with _intraday_slot():
+        api = api_factory()
+        try:
+            data = await call(api)
+        except ValueError as e:
+            raise ToolError(f"validation error: {e}") from e
+        except ConnectionError as e:
+            raise ToolError(f"connection error: {e}") from e
+        finally:
+            try:
+                api.close()
+            except Exception:
+                logger.exception("Failed to close transient intraday session")
     return _finish(data, response_format, config)
 
 

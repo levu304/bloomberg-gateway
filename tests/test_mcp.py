@@ -172,7 +172,7 @@ def test_field_info_empty_ids_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 # --- 3.x/4.x mcp_tools handlers, formatter, error mapping ---------------------
 
 import asyncio  # noqa: E402
-from collections.abc import Iterator  # noqa: E402
+from collections.abc import Callable, Iterator  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 
 import mcp_tools  # noqa: E402
@@ -418,6 +418,81 @@ def test_intraday_ticks_close_on_error_and_classify() -> None:
     assert api.closed is True
 
 
+def test_intraday_concurrency_bounded_to_two_sessions() -> None:
+    state: dict[str, Any] = {"active": 0, "peak": 0}
+    built: list[Any] = []
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingApi(FakeApi):
+            async def get_bar_data(
+                self, tickers: Any = None, eventTypes: Any = None, **kw: Any
+            ) -> Any:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                if state["active"] == 2:
+                    started.set()
+                await release.wait()
+                state["active"] -= 1
+                return [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+
+        def factory() -> BlockingApi:
+            api = BlockingApi()
+            built.append(api)
+            return api
+
+        async def call() -> Any:
+            return await get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+            )
+
+        tasks = [asyncio.create_task(call()) for _ in range(5)]
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # Excess calls wait: no extra ApiBB construction while two are active.
+        assert len(built) == 2
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert results == [[{"ticker": "AAA Equity", "PX_LAST": "7"}]] * 5
+        assert state["peak"] == 2
+        assert len(built) == 5
+
+    asyncio.run(run())
+
+
+def test_intraday_close_failure_preserves_success() -> None:
+    api, _pool = _fake()
+
+    def boom() -> bool:
+        raise RuntimeError("close boom")
+
+    api.close = boom  # type: ignore[method-assign]
+    out = asyncio.run(
+        get_intraday_bars(
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=lambda: api
+        )
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+
+
+def test_intraday_close_failure_preserves_classified_error() -> None:
+    api, _pool = _fake()
+    api.error = ConnectionError("session down")
+
+    def boom() -> bool:
+        raise RuntimeError("close boom")
+
+    api.close = boom  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"connection.*session down"):
+        asyncio.run(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                api_factory=lambda: api,
+            )
+        )
+
+
 def test_blank_ticker_rejected_without_call() -> None:
     api, pool = _fake()
     with pytest.raises(ToolError, match=r"validation.*tickers"):
@@ -453,6 +528,18 @@ def test_finish_uses_supplied_config_caps() -> None:
     assert "showing 1 of 3 rows" in out
 
 
+def test_sync_handler_threads_config_caps_to_formatter() -> None:
+    api, pool = _fake()
+    api.string_result = [{"a": 1}, {"a": 2}]
+    out = get_reference_data(
+        pool,
+        ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"], response_format="markdown"),
+        {"MCP_MAX_ROWS": "1"},
+    )
+    assert isinstance(out, str)
+    assert "showing 1 of 2 rows" in out
+
+
 def test_get_index_members_upstream_string_raises_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -468,6 +555,62 @@ def test_get_index_members_upstream_string_raises_connection_error(
     monkeypatch.setattr(blp1.BloombergApi, "get_bulk_data", fake_bulk)
     with pytest.raises(ConnectionError, match=r"Failed to open //blp/refdata"):
         blp1.ApiBB().getIndexMembers(["VNINDEX"])
+
+
+def test_by_index_methods_raise_connection_error_on_failure_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import blp1
+
+    bulk_calls: list[tuple[Any, ...]] = []
+    downstream: list[str] = []
+
+    def fake_bulk(self: blp1.BloombergApi, *args: Any, **kwargs: Any) -> str:
+        bulk_calls.append(args)
+        return "Failed to open //blp/refdata"
+
+    def fake_downstream(name: str) -> Any:
+        def _fake(self: blp1.BloombergApi, *args: Any, **kwargs: Any) -> Any:
+            downstream.append(name)
+            return []
+
+        return _fake
+
+    monkeypatch.setattr(blp1.ApiBB, "start", lambda self: None)
+    monkeypatch.setattr(blp1.BloombergApi, "get_bulk_data", fake_bulk)
+    monkeypatch.setattr(blp1.BloombergApi, "get_field_data", fake_downstream("field"))
+    monkeypatch.setattr(blp1.BloombergApi, "get_historical_data", fake_downstream("hist"))
+    api = blp1.ApiBB()
+    calls: list[Callable[[], Any]] = [
+        lambda: api.get_historical_data_by_index(["VNINDEX"], ["PX_LAST"], "20240101", "20240102"),
+        lambda: api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"]),
+        lambda: api.get_bulk_data_by_index(["VNINDEX"], ["PX_LAST"]),
+    ]
+    for call in calls:
+        with pytest.raises(ConnectionError, match=r"Failed to open //blp/refdata"):
+            call()
+    # One bulk fetch per method (the shared helper); no downstream call ran.
+    assert len(bulk_calls) == 3
+    assert downstream == []
+
+
+def test_field_search_service_open_failure_raises_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([], open_service_result=False)
+    api = _make_apibb(monkeypatch, session)
+    with pytest.raises(ConnectionError, match=r"Failed to open //blp/apiflds"):
+        api.field_search("volume")
+
+
+def test_search_fields_service_open_failure_is_connection_tool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([], open_service_result=False)
+    api = _make_apibb(monkeypatch, session)
+    pool = FakePool(api)  # type: ignore[arg-type]
+    with pytest.raises(ToolError, match=r"connection.*Failed to open //blp/apiflds"):
+        search_fields(pool, SearchFieldsInput(search="volume"))
 
 
 def test_intraday_invalid_window_rejected_before_factory() -> None:
@@ -518,6 +661,22 @@ def test_formatter_markdown_char_cap_visible_truncation() -> None:
     assert "Truncated" in out and "20" in out
 
 
+def test_formatter_markdown_escapes_header_names() -> None:
+    out = format_result([{"a|b": 1, "c\nd": 2}], "markdown", 100, 20000)
+    assert isinstance(out, str)
+    assert "| a\\|b | c d |" in out
+    assert "| a|b |" not in out
+
+
+def test_formatter_markdown_char_cap_notice_counts_only_present_rows() -> None:
+    rows = [{"n": "x" * 50} for _ in range(20)]
+    out = format_result(rows, "markdown", 100, 120)
+    assert isinstance(out, str)
+    present = out.count("x" * 50)
+    assert present == 1
+    assert f"showing {present} of 20 rows" in out
+
+
 def test_resolve_format_caps_fallbacks() -> None:
     assert resolve_format_caps({}) == (100, 20000)
     assert resolve_format_caps({"MCP_MAX_ROWS": "bogus", "MCP_MAX_CHARS": "-3"}) == (100, 20000)
@@ -566,7 +725,6 @@ from mcp_server import (  # noqa: E402
     ensure_http_bind_allowed,
     resolve_host,
     resolve_port,
-    resolve_transport,
 )
 from starlette.testclient import TestClient  # noqa: E402
 
@@ -599,14 +757,20 @@ def test_resolve_port_fallbacks() -> None:
     assert resolve_port({"MCP_PORT": "9000"}) == 9000
 
 
-def test_resolve_host_and_transport() -> None:
+def test_resolve_host() -> None:
     assert resolve_host({}) == "127.0.0.1"
     assert resolve_host({"MCP_HOST": "0.0.0.0"}) == "0.0.0.0"
-    assert resolve_transport({}) == "stdio"
-    assert resolve_transport({"MCP_TRANSPORT": "bogus"}) == "stdio"
-    assert resolve_transport({"MCP_TRANSPORT": "streamable-http"}) == "streamable-http"
-    assert resolve_transport({"MCP_TRANSPORT": "stdio"}, "streamable-http") == "streamable-http"
-    assert resolve_transport({"MCP_TRANSPORT": "streamable-http"}, "stdio") == "stdio"
+
+
+def test_entrypoint_has_no_stdio_path() -> None:
+    root = Path(__file__).resolve().parent.parent
+    source = (root / "Bloomberg_API" / "mcp_server.py").read_text()
+    lowered = source.lower()
+    assert "stdio" not in lowered
+    assert "resolve_transport" not in source
+    assert "MCP_TRANSPORT" not in source
+    assert "--http" not in source
+    assert "--stdio" not in source
 
 
 def test_nonloopback_without_key_refused_loopback_allowed() -> None:
@@ -632,8 +796,12 @@ def test_bearer_middleware_blocks_and_passes() -> None:
         await send({"type": "http.response.body", "body": b"ok"})
 
     client = TestClient(BearerAuthMiddleware(fake_app, "secret"))
-    assert client.get("/mcp").status_code == 401
-    assert client.get("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    denied = client.get("/mcp")
+    assert denied.status_code == 401
+    assert denied.headers.get("www-authenticate") == "Bearer"
+    wrong = client.get("/mcp", headers={"Authorization": "Bearer wrong"})
+    assert wrong.status_code == 401
+    assert wrong.headers.get("www-authenticate") == "Bearer"
 
     # Non-ASCII token bytes must be a clean 401, not a compare_digest TypeError.
     async def call_non_ascii() -> list[dict[str, Any]]:
@@ -653,7 +821,9 @@ def test_bearer_middleware_blocks_and_passes() -> None:
         await BearerAuthMiddleware(fake_app, "secret")(scope, receive, send)
         return sent
 
-    assert asyncio.run(call_non_ascii())[0]["status"] == 401
+    sent = asyncio.run(call_non_ascii())
+    assert sent[0]["status"] == 401
+    assert (b"www-authenticate", b"Bearer") in sent[0]["headers"]
     assert reached == []
     ok = client.get("/mcp", headers={"Authorization": "Bearer secret"})
     assert ok.status_code == 200 and ok.text == "ok"
@@ -671,6 +841,27 @@ def _mcp_init_payload() -> dict[str, Any]:
             "clientInfo": {"name": "pytest", "version": "0"},
         },
     }
+
+
+def test_nonloopback_startup_warns_plaintext(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from mcp_server import log_startup_warnings
+
+    with caplog.at_level(logging.WARNING, logger="mcp_server"):
+        log_startup_warnings("0.0.0.0", 8080, "secret")
+    assert "plaintext" in caplog.text
+    assert "TLS" in caplog.text
+
+
+def test_loopback_no_key_startup_warning_retained(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from mcp_server import log_startup_warnings
+
+    with caplog.at_level(logging.WARNING, logger="mcp_server"):
+        log_startup_warnings("127.0.0.1", 8080, "")
+    assert "without MCP_API_KEY" in caplog.text
 
 
 def test_http_app_bearer_gate_on_real_mcp_app() -> None:
@@ -696,23 +887,64 @@ def test_http_app_loopback_without_key_starts() -> None:
         assert resp.status_code == 200
 
 
-def test_stdio_launch_handshake_lists_tier1_tools() -> None:
+def test_mcp_docs_are_remote_only_with_tls_guidance() -> None:
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env_example = (root / "Bloomberg_API" / ".env.example").read_text()
+    for doc in (readme, env_example):
+        assert "stdio" not in doc.lower()
+        assert "MCP_TRANSPORT" not in doc
+    assert "http://127.0.0.1:8080/mcp" in readme
+    assert "TLS-terminating" in readme
+    assert "TLS-terminating" in env_example
+
+
+def test_http_launch_handshake_lists_tier1_tools() -> None:
+    import socket
+    import subprocess
+
     from mcp.client.session import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp.client.streamable_http import streamable_http_client
 
     root = Path(__file__).resolve().parent.parent
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {**os.environ, "ENV": "test", "MCP_HOST": "127.0.0.1", "MCP_PORT": str(port)}
+    env.pop("MCP_API_KEY", None)
+    env.pop("MCP_TRANSPORT", None)
+    proc = subprocess.Popen(
+        [sys.executable, "mcp_server.py"],
+        cwd=str(root / "Bloomberg_API"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
 
     async def handshake() -> list[str]:
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=["mcp_server.py"],
-            cwd=str(root / "Bloomberg_API"),
-            env={**os.environ, "ENV": "test"},
-        )
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                tools = await session.list_tools()
-                return [t.name for t in tools.tools]
+        url = f"http://127.0.0.1:{port}/mcp"
+        last_error: Exception = RuntimeError("server never became ready")
+        for _ in range(50):
+            if proc.poll() is not None:
+                raise RuntimeError(f"mcp_server exited early with code {proc.returncode}")
+            try:
+                async with streamable_http_client(url) as (read, write, _session_id):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        return [t.name for t in tools.tools]
+            except Exception as e:  # server not listening yet
+                last_error = e
+                await asyncio.sleep(0.2)
+        raise last_error
 
-    assert set(asyncio.run(handshake())) == TIER1_TOOLS
+    try:
+        assert set(asyncio.run(handshake())) == TIER1_TOOLS
+    finally:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=10)

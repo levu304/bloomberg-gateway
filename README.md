@@ -128,38 +128,36 @@ own session pool (same `BLOOMBERG_SYNC_POOL_*` settings), so each MCP
 process adds its own pool slots (default 2) to the host terminal's
 simultaneous sessions.
 
-Run over stdio (default, no network listener):
+The server is remote-only: every startup serves streamable-http
+(loopback by default, no transport-selection setting):
 
 ```
 cd Bloomberg_API && uv run python mcp_server.py
 ```
 
-Streamable-HTTP (loopback by default; `--stdio` forces stdio and
-`MCP_TRANSPORT` selects the env default):
-
-```
-cd Bloomberg_API && uv run python mcp_server.py --http
-```
-
-Client configuration (stdio):
+This listens on `http://127.0.0.1:8080/mcp` unless `MCP_HOST` / `MCP_PORT`
+say otherwise. Client configuration (HTTP URL; add the `headers` block
+only when `MCP_API_KEY` is set):
 
 ```json
 {
   "mcpServers": {
     "bloomberg-gateway": {
-      "command": "uv",
-      "args": ["run", "python", "mcp_server.py"],
-      "cwd": "/path/to/bloomberg-gateway/Bloomberg_API"
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer <MCP_API_KEY>" }
     }
   }
 }
 ```
 
-Settings (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_API_KEY`,
-`MCP_MAX_ROWS`, `MCP_MAX_CHARS`) and defaults are documented in
+Settings (`MCP_HOST`, `MCP_PORT`, `MCP_API_KEY`, `MCP_MAX_ROWS`,
+`MCP_MAX_CHARS`) and defaults are documented in
 `Bloomberg_API/.env.example`. Binding HTTP to a non-loopback host
 requires `MCP_API_KEY`; when a key is set, HTTP requests must carry
-`Authorization: Bearer <key>`. Tool results are structured JSON by
+`Authorization: Bearer <key>`. Non-loopback deployment also requires a
+TLS-terminating proxy in front of the server or a trusted private
+network: the server itself speaks plaintext HTTP, so credentials and
+data traverse it unencrypted. Tool results are structured JSON by
 default (`response_format="markdown"` opts into a capped table with a
 visible truncation notice); failures are structured tool errors
 (validation / connection / upstream), never data rows.

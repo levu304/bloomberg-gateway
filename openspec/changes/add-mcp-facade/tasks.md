@@ -24,9 +24,9 @@
 
 ## 5. Server entrypoint, transport, auth, config, docs
 
-- [x] 5.1 Implement `mcp_server.py`: FastMCP assembly registering exactly the nine tier-1 tools, stdio default transport, `MCP_TRANSPORT` env plus `--http`/`--stdio` CLI selection, `MCP_HOST`/`MCP_PORT` resolution with fallback to `127.0.0.1`/`8080` — verification: tests assert `tools/list` equals the nine tier-1 names and an invalid port falls back to the default
+- [x] 5.1 Implement `mcp_server.py`: FastMCP assembly registering exactly the nine tier-1 tools, streamable-http-only serving on every startup (no stdio, no `MCP_TRANSPORT`, no `--http`/`--stdio`), `MCP_HOST`/`MCP_PORT` resolution with fallback to `127.0.0.1`/`8080` — verification: tests assert `tools/list` equals the nine tier-1 names over HTTP, an invalid port falls back to the default, and the entrypoint contains no stdio transport path (superseded by §8.2)
 - [x] 5.2 Implement HTTP safety: Bearer middleware when `MCP_API_KEY` is set (constant-time compare, rejected requests never reach a tool), refusal to start on non-loopback bind without a key, loopback start without a key — verification: ASGI-level tests cover unauthenticated rejection, authenticated pass-through with a fake tool, non-loopback-no-key startup refusal, and loopback-no-key startup
-- [x] 5.3 Document MCP settings in `Bloomberg_API/.env.example` (transport, host, port, key, format caps, defaults) and add README MCP run/client-configuration notes including the per-process session-count caveat — verification: the documented stdio launch command performs an MCP handshake against the test/fake environment as written
+- [x] 5.3 Document MCP settings in `Bloomberg_API/.env.example` (host, port, key, format caps, defaults; no transport setting) and add README MCP run/client-configuration notes: HTTP client URL config, loopback default, non-loopback key plus TLS-terminating-proxy/trusted-network requirement, and the per-process session-count caveat — verification: the documented HTTP launch and client URL perform an MCP handshake against the test/fake environment as written (superseded by §8.8)
 
 ## 6. Integration verification
 
@@ -40,7 +40,7 @@
 
 ## 7. Post-review fixes (PR #78 code review)
 
-Fixes below are applied in the working tree and pending commit/push to the PR branch; this section records them so the archived change matches the shipped code.
+Fixes below were applied and pushed to the PR branch (fix commit `0d0e0f1`, docs commit `b7bdba8`); this section records them so the archived change matches the shipped code. Second-review fixes and all deferred findings are tracked in §8.
 
 - [x] 7.1 Byte-safe Bearer comparison in `mcp_server.py` (raw-bytes token vs encoded key) so malformed/non-ASCII `Authorization` values get a clean 401 — verification: ASGI-scope test with non-ASCII header bytes asserts 401 and no tool execution
 - [x] 7.2 `ApiBB.getIndexMembers` converts a bulk-data failure string to `ConnectionError` so universe upstream failures classify as connection/upstream tool errors — verification: monkeypatched upstream-string test asserts `ConnectionError` carrying the failure text
@@ -50,3 +50,17 @@ Fixes below are applied in the working tree and pending commit/push to the PR br
 - [x] 7.6 Thread the merged runtime config (dotenv + environment) from server wrappers into handlers/formatter so `MCP_MAX_ROWS`/`MCP_MAX_CHARS` in `.env.development` take effect — verification: `_finish` test with supplied caps asserts visible truncation at the configured row cap
 - [x] 7.7 Non-empty docstring descriptions on all nine registered tools — verification: `tools/list` test asserts every tier-1 tool description is non-empty
 - [x] 7.8 Re-run full quality gate after review fixes — verification: `ruff check`, `ruff format --check`, `mypy` (strict), `pyscn`, and `pytest --cov` all pass (362 tests, coverage floor met)
+
+## 8. Review round 2, deferred findings, and remote-only transport
+
+Revision note: at the time of writing, 8.1 code/tests already exist in the working tree (uncommitted, from the review of commit `0d0e0f1`); entrypoint code still serves stdio until 8.2 is applied. Tasks 5.1 and 5.3 are reopened and superseded by 8.2 and 8.8.
+
+- [x] 8.1 Record second-review fixes already in the working tree: historical tool description states dates as `yyyymmdd`; handler-level test proves a sync handler threads merged-config caps to the formatter — verification: both behaviors covered in `tests/test_mcp.py` (363-test suite green at writing)
+- [x] 8.2 Remote-only transport in `mcp_server.py`: remove `TRANSPORTS`/`resolve_transport` stdio default and `--http`/`--stdio` CLI; every startup runs the bind-safety check and serves streamable-http on `MCP_HOST`/`MCP_PORT` (loopback-no-key warning retained); replace stdio tests (`resolve_transport` cases, stdio-launch handshake) with HTTP `tools/list` startup coverage — verification: no stdio path remains in the entrypoint, HTTP handshake lists the nine tier-1 tools, invalid-port fallback intact
+- [x] 8.3 `field_search` service-open failure: `BloombergApi.field_search` raises `ConnectionError("Failed to open //blp/apiflds")` when `_open_service` fails instead of returning an empty list; MCP `bloomberg_search_fields` surfaces it through existing connection-error classification; Flask `/getFieldSearch` route code unchanged (already maps `ConnectionError`) — verification: fake `_open_service=False` tests at `ApiBB` and MCP handler level assert classified error with no empty-list success, existing route tests pass
+- [x] 8.4 Shared `INDX_MEMBERS` helper: extract one helper (start, bulk fetch, failure-string → `ConnectionError`, member-ticker mapping) used by `getIndexMembers` and the three by-index `ApiBB` methods, preserving each caller's downstream calls — verification: failure-string tests for each by-index method assert `ConnectionError`; existing by-index route tests pass
+- [x] 8.5 Intraday bounded and cleanup-safe: bound concurrent transient intraday sessions to two (excess calls wait, no extra `ApiBB` construction); catch `close()` failures in `_intraday` cleanup so data and the original classified error are preserved — verification: fake-`api_factory` concurrency test asserts at most two concurrent sessions; close-raising fake preserves success data and error classification
+- [x] 8.6 Markdown correctness: escape header names with the same pipe/newline handling as cell values; make character-cap truncation include only rows that fit so the notice count equals rows present — verification: unit tests cover pipe/newline column names and character-cap truncation counts
+- [x] 8.7 Bearer challenge and plaintext warning: add `WWW-Authenticate: Bearer` to 401 responses; log plaintext warning on non-loopback startup — verification: ASGI tests assert the header on missing-token and malformed-token 401s; non-loopback startup log capture asserts the warning
+- [x] 8.8 Docs and TLS guidance: remove stdio/`MCP_TRANSPORT` from README and `Bloomberg_API/.env.example`; document HTTP client URL configuration and require a TLS-terminating proxy or trusted private network for non-loopback deployment — verification: no stdio transport instructions remain in docs; documented launch plus client URL handshakes against the fake environment as written
+- [x] 8.9 Re-run full gate and validation: `ruff check`, `ruff format --check`, strict `mypy`, `pyscn`, `pytest --cov` all pass; `openspec validate add-mcp-facade --strict` passes; GitNexus `detect-changes` run before commit — verification: every command passes and results are recorded with the commit

@@ -349,6 +349,8 @@ class BloombergApi(object):
             except BaseException:
                 self._mark_invalidated()
                 raise
+        else:
+            raise ConnectionError("Failed to open //blp/apiflds")
         return rows
 
     def field_info(self, field_ids: Union[str, list[str]]) -> Union[list[dict[str, Any]], str]:
@@ -914,7 +916,8 @@ class ApiBB(BloombergApi):
     def __init__(self) -> None:
         super().__init__()
 
-    def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
+    def _index_member_tickers(self, indices: Union[str, list[str]]) -> list[str]:
+        """Fetch INDX_MEMBERS tickers; a failure string becomes ConnectionError."""
         if isinstance(indices, str):
             indices = [indices]
         self.start()
@@ -922,6 +925,9 @@ class ApiBB(BloombergApi):
         if isinstance(tickers, str):
             raise ConnectionError(tickers)
         return list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
+
+    def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
+        return self._index_member_tickers(indices)
 
     def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:
         """ "
@@ -1092,11 +1098,7 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_historical_data(members_list, fields, start_date, end_date, **kwargs)
         return data
@@ -1107,11 +1109,7 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_field_data(members_list, flds, **kwargs)
         return data
@@ -1122,14 +1120,7 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        if isinstance(indices, str):
-            indices = [indices]
-
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_bulk_data(members_list, flds, **kwargs)
         return data

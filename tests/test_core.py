@@ -2072,6 +2072,53 @@ def test_pooled_native_stop_false_quarantines_slot(
     pool.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("stop_error", "stop_result"),
+    [(RuntimeError("stop boom"), True), (None, False)],
+    ids=["exception", "false"],
+)
+def test_pooled_refresh_stop_failure_stays_quarantined_after_cleanup_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_error: Optional[BaseException],
+    stop_result: bool,
+) -> None:
+    first = ScriptedSession(start_result=True)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def session_factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", session_factory)
+
+    def api_factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(api_factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        api._mark_invalidated()
+        first._stop_error = stop_error
+        first._stop_result = stop_result
+        with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+            api.start()
+        assert created == [first]
+        assert first.stop_calls == 1
+        # Later cleanup stop succeeds if attempted.
+        first._stop_error = None
+        first._stop_result = True
+    assert first.stop_calls == 2
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
+
+
 _OPEN_FAILURE_CASES: list[tuple[str, str, Any]] = [
     ("field_search", "//blp/apiflds", []),
     ("get_field_data", "//blp/refdata", "Failed to open //blp/refdata"),

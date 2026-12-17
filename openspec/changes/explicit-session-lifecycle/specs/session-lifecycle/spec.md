@@ -175,11 +175,15 @@ The gateway SHALL mark a session unusable when its native start raises or report
 - **THEN** the slot is quarantined rather than returned to capacity
 
 ### Requirement: Unconfirmed stop blocks replacement
-When a session must be replaced after invalidation or stop, the gateway SHALL create the replacement only after the old native session's stop is confirmed. An unconfirmed stop SHALL leave the session unusable and quarantine its slot.
+When a session must be replaced after invalidation or stop, the gateway SHALL create the replacement only after the old native session's stop is confirmed. An unconfirmed stop during pooled refresh SHALL leave the wrapper unusable and quarantine its slot until process restart, even if later cleanup confirms stop. Standalone wrappers without a pool lease SHALL retain the ability to retry stop on a later start before creating a replacement.
 
 #### Scenario: Refresh stop fails
 - **WHEN** an invalidated session's stop raises or returns false during replacement
-- **THEN** no replacement session is created and the slot is quarantined
+- **THEN** no replacement session is created and the slot is quarantined on lease release
+
+#### Scenario: Cleanup confirms stop after pooled refresh fails
+- **WHEN** an invalidated pooled session's refresh stop raises or returns false, and a later cleanup attempt confirms stop before process restart
+- **THEN** the slot remains quarantined and cannot satisfy another checkout
 
 #### Scenario: Confirmed refresh
 - **WHEN** the invalidated session's stop is confirmed

@@ -31,6 +31,7 @@ class BloombergApi(object):
         self._stopped = False
         self._closed = False
         self._close_ok = True
+        self._refresh_stop_unconfirmed = False
         self._create_session()
 
     def _create_session(self) -> None:
@@ -42,6 +43,7 @@ class BloombergApi(object):
         self._started = False
         self._invalidated = False
         self._stopped = False
+        self._refresh_stop_unconfirmed = False
 
     @property
     def invalidated(self) -> bool:
@@ -127,6 +129,9 @@ class BloombergApi(object):
         ):
             if getattr(self, "session", None) is not None and not getattr(self, "_stopped", True):
                 if not self._stop_session("session refresh"):
+                    # Retain until lease release: later cleanup confirming stop
+                    # must not clear this outcome for a pooled wrapper.
+                    self._refresh_stop_unconfirmed = True
                     raise ConnectionError("Bloomberg session stop could not be confirmed")
             self._create_session()
         session = self.session

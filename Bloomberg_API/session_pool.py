@@ -11,6 +11,10 @@ def _is_invalidated(api: Any) -> bool:
     return bool(getattr(api, "invalidated", False) or getattr(api, "_invalidated", False))
 
 
+def _refresh_stop_unconfirmed(api: Any) -> bool:
+    return bool(getattr(api, "_refresh_stop_unconfirmed", False))
+
+
 def _close(api: Any) -> bool:
     close = getattr(api, "close", None)
     if not callable(close):
@@ -157,15 +161,21 @@ class SessionPool:
                 return
             lease._released = True
             healthy = (
-                not self._closed and not lease._forced_invalidate and not _is_invalidated(lease.api)
+                not self._closed
+                and not lease._forced_invalidate
+                and not _is_invalidated(lease.api)
+                and not _refresh_stop_unconfirmed(lease.api)
             )
             if healthy:
                 self._idle.append(lease.api)
                 self._cond.notify_all()
                 return
+        # Capture before cleanup (outside the lock): a later confirmed stop
+        # cannot clear quarantine from a failed pooled refresh stop.
+        refresh_unconfirmed = _refresh_stop_unconfirmed(lease.api)
         ok = _close(lease.api)
         with self._cond:
-            if ok:
+            if ok and not refresh_unconfirmed:
                 self._slots_used -= 1
             else:
                 self._quarantined += 1

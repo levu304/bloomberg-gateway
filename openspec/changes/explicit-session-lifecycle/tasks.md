@@ -55,3 +55,9 @@
 
 - [x] 10.1 In `SessionPool.acquire()`, enforce the original monotonic deadline after each condition wait and before taking an idle session or reserving capacity. Preserve the immediate checkout attempt, shutdown precedence, and factory execution outside the lock.
 - [x] 10.2 Add deterministic regression coverage for late return to idle and late release of capacity for creation. Advance a controlled clock past the deadline before the waiter rechecks capacity. Assert the existing exhaustion error and verify a later checkout can use the available capacity. Run the session pool tests before requesting review.
+
+## 11. PR #72 quarantine finding
+
+- [x] 11.1 Add a one-slot pool regression for each refresh stop failure: `False` and exception. Configure a later cleanup stop to succeed if attempted. Verify the refresh error survives, no replacement is created, the slot stays quarantined after release, and checkout reports exhaustion.
+- [x] 11.2 Carry the failed refresh stop outcome into pool release so later cleanup success cannot restore capacity. Preserve standalone retry behavior and keep native cleanup outside the pool lock.
+- [x] 11.3 Run the new regression cases, existing standalone refresh tests, and the fake-backed suite. Record results before requesting review.

@@ -35,6 +35,16 @@ After an incomplete receive or a session failure that leaves reuse uncertain, th
 - **WHEN** a field or bulk request times out and its terminal response remains unread
 - **THEN** the caller receives the existing timeout result and a later call uses a different session without consuming abandoned events
 
+#### Scenario: Field search fails before completion
+- **WHEN** field search fails during send, receive, or parsing before it has consumed and processed the final response
+- **THEN** the original error propagates and the pool does not return that session to idle
+- **AND** replacement requires confirmed stop and does not consume the abandoned response
+
+#### Scenario: Terminal reference event ends the read
+- **WHEN** a field or bulk reader sees `REQUEST_FAILURE`, `SESSION_TERMINATED`, or `SESSION_STARTUP_FAILURE` before the final response
+- **THEN** the reader invalidates the session and ends iteration without another event poll
+- **AND** the caller receives rows already collected in the existing result format
+
 #### Scenario: Follow-on request within one route
 - **WHEN** index member lookup abandons its receive and the route proceeds to another synchronous request
 - **THEN** the next request does not use the invalidated session

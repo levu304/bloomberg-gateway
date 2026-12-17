@@ -324,6 +324,8 @@ class ScriptedSession:
         try_error: Optional[BaseException] = None,
         stop_error: Optional[BaseException] = None,
         stop_result: Union[bool, None] = True,
+        next_error: Optional[BaseException] = None,
+        next_error_at: int = 1,
     ) -> None:
         self.queue: deque[ScriptedEvent] = deque(events if events else [])
         self.next_event_timeouts: list[Any] = []
@@ -335,6 +337,9 @@ class ScriptedSession:
         self._try_error = try_error
         self._stop_error = stop_error
         self._stop_result = stop_result
+        self._next_error = next_error
+        self._next_error_at = next_error_at
+        self._next_calls = 0
         self.sent_requests: list[Any] = []
         self.subscribe_calls: list[Any] = []
         self.unsubscribe_calls: list[Any] = []
@@ -347,6 +352,9 @@ class ScriptedSession:
 
     def nextEvent(self, timeout: Any = None) -> ScriptedEvent:
         self.next_event_timeouts.append(timeout)
+        self._next_calls += 1
+        if self._next_error is not None and self._next_calls == self._next_error_at:
+            raise self._next_error
         if not self.queue:
             raise AssertionError("ScriptedSession event queue exhausted")
         return self.queue.popleft()
@@ -522,10 +530,9 @@ def test_rec_events_non_response_non_timeout_consumed_and_continues() -> None:
     ]
 
 
-def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
-    # Pin (issue #20): rec_events checks ev.messageType(), but messageType lives
-    # on Message, not Event, so the SessionTerminated break is dead — receiving
-    # continues past a terminated-session message to the next RESPONSE.
+def test_rec_events_session_terminated_message_ends_iteration_without_poll() -> None:
+    # Supersedes issue #20 pin: messageType lives on Message; a terminal
+    # message ends iteration immediately, so the queued RESPONSE is never polled.
     session = ScriptedSession(
         [
             ScriptedEvent(
@@ -535,7 +542,9 @@ def test_rec_events_session_terminated_message_does_not_stop_issue20() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
         ]
     )
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == ["after"]
+    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == []
+    assert session.next_event_timeouts == [500]
+    assert len(session.queue) == 1
 
 
 def _abnormal_tracker() -> tuple[list[bool], Callable[[], None]]:
@@ -594,10 +603,41 @@ def test_rec_events_session_terminated_calls_on_abnormal() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
         ]
     )
+    assert (
+        list(rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal))
+        == []
+    )
+    assert calls == [True]
+    assert session.next_event_timeouts == [500]
+    assert len(session.queue) == 1
+
+
+_TERMINAL_EVENTS: list[tuple[str, int]] = [
+    ("RequestFailure", blpapi.Event.REQUEST_STATUS),
+    ("SessionTerminated", blpapi.Event.SESSION_STATUS),
+    ("SessionStartupFailure", blpapi.Event.SESSION_STATUS),
+]
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_rec_events_terminal_event_ends_iteration_without_poll(
+    message_type: str, event_type: int
+) -> None:
+    calls, on_abnormal = _abnormal_tracker()
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(py_value="partial")]),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
+        ]
+    )
     assert list(
         rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
-    ) == ["after"]
+    ) == ["partial"]
     assert calls == [True]
+    # No poll after the terminal event; the late RESPONSE stays unread.
+    assert session.next_event_timeouts == [500, 500]
+    assert len(session.queue) == 1
 
 
 def _distinct_factory(
@@ -719,6 +759,87 @@ def test_field_data_interrupted_parse_marks_invalidated_and_next_call_fresh(
         {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
     ]
     assert created == [first, second]
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_field_data_terminal_event_preserves_partial_shape_and_discards_session(
+    monkeypatch: pytest.MonkeyPatch, message_type: str, event_type: int
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "PX_LAST": 10.5}
+    ]
+    assert api.invalidated is True
+    # Terminal ended the read: no poll after it, late RESPONSE unread.
+    assert first.next_event_timeouts == [500, 500]
+    assert len(first.queue) == 1
+    assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
+
+
+@pytest.mark.parametrize(("message_type", "event_type"), _TERMINAL_EVENTS)
+def test_bulk_data_terminal_event_preserves_partial_shape_and_discards_session(
+    monkeypatch: pytest.MonkeyPatch, message_type: str, event_type: int
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.PARTIAL_RESPONSE,
+                [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])],
+            ),
+            ScriptedEvent(event_type, [ScriptedMessage(message_type=message_type)]),
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])],
+            ),
+        ]
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+    api = blp1_module.ApiBB()
+    assert api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "ACB VN Equity", "field": "PX_LAST", "value": 10.5}
+    ]
+    assert api.invalidated is True
+    assert first.next_event_timeouts == [500, 500]
+    assert len(first.queue) == 1
+    assert api.get_bulk_data(["FPT VN Equity"], ["PX_LAST"]) == [
+        {"ticker": "FPT VN Equity", "field": "PX_LAST", "value": 42}
+    ]
+    assert created == [first, second]
+    assert first.stop_calls == 1
 
 
 def test_index_field_chained_request_after_lookup_timeout_uses_fresh_session(
@@ -967,6 +1088,78 @@ def test_field_search_request_failure_returns_collected_rows(
     assert api.field_search("volume") == [_field_search_row("PX_LAST")]
     assert session.stop_calls == 0
     assert api.invalidated is True
+
+
+def test_field_search_send_failure_preserves_error_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("PX_LAST")])],
+        send_error=RuntimeError("send boom"),
+    )
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="send boom"):
+        api.field_search("volume")
+    assert api.invalidated is True
+    assert session.next_event_timeouts == []
+    assert len(session.queue) == 1
+
+
+def test_field_search_receive_failure_preserves_error_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ],
+        next_error=RuntimeError("receive boom"),
+        next_error_at=2,
+    )
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="receive boom"):
+        api.field_search("volume")
+    assert api.invalidated is True
+    assert session.next_event_timeouts == [500, 500]
+    assert len(session.queue) == 1
+
+
+def test_field_search_parse_failure_pooled_next_checkout_fresh_after_confirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_search_message("PX_LAST")]),
+            # Bad payload: no "fieldData" key -> KeyError during parsing,
+            # with the final RESPONSE still queued unread.
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [ScriptedMessage(payload={})]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("VOLUME")]),
+        ]
+    )
+    second = ScriptedSession(
+        [ScriptedEvent(blpapi.Event.RESPONSE, [_field_search_message("HIGH")])]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+
+    def factory() -> blp1_module.ApiBB:
+        api = blp1_module.ApiBB()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    with pool.acquire() as api:
+        with pytest.raises(KeyError):
+            api.field_search("volume")
+        assert api.invalidated is True
+        # Not yet stopped inside the lease; unread RESPONSE still queued.
+        assert len(first.queue) == 1
+    # Release stops the poisoned session (confirmed) and frees the slot.
+    assert first.stop_calls == 1
+    assert len(first.queue) == 0
+    with pool.acquire() as api:
+        assert api.field_search("volume") == [_field_search_row("HIGH")]
+    assert created == [first, second]
+    pool.shutdown()
 
 
 # --- process.process_ref / elemValue / failure classification -----------------

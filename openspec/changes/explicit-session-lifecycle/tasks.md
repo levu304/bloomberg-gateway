@@ -3,7 +3,7 @@
 ## 1. Explicit lifecycle and receive safety
 
 - [x] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Treat a native stop that raises or returns `False` as a stop failure. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures (exception and `False` return) without error masking.
-- [x] 1.2 Track confirmed completion across pooled synchronous readers, including the field/bulk `rec_events` paths. Preserve existing results and timeout errors; scripted tests must show that timeout, terminal session failure, and interrupted parsing cannot pass abandoned events to a later call, including a chained index request.
+- [x] 1.2 Complete receive safety across pooled synchronous readers. Invalidate field search if send, receive, or parsing raises before final response processing completes; preserve the original error. Test a partial field-search response that fails parsing with unread events queued, then verify the next checkout uses a fresh native session after confirmed stop. End field/bulk `rec_events` iteration immediately on terminal request or session events; test partial rows followed by each terminal event, assert no further poll, retain existing result shapes, and verify the session is discarded. Keep existing timeout and chained-index regression coverage.
 - [x] 1.3 Mark a session invalidated when native start raises or reports not started, and require a confirmed stop before creating a replacement after invalidation. Treat a native stop returning `False` as unconfirmed. Add scripted tests for pooled reuse after failed start and refresh stop failure caused by an exception or `False` return.
 
 ## 2. Pool and settings
@@ -20,5 +20,5 @@
 
 ## 4. End-to-end verification
 
-- [x] 4.1 Run the repo's existing fake-backed quality gates and verify repeated mixed route traffic maintains the configured synchronous cap, never reuses a poisoned session, and quarantines slots when a native stop returns `False`.
+- [x] 4.1 Rerun the repo's existing fake-backed quality gates, including the receive-safety regressions in 1.2. Verify repeated mixed route traffic maintains the configured synchronous cap, never reuses a poisoned session, and quarantines slots when a native stop returns `False`.
 - [x] 4.2 Before enabling in production, record authorized terminal measurements for cold/warm latency, checkout saturation, simultaneous session headroom, native stop behavior, and orderly shutdown. Use results to confirm defaults or document a deployment override and rollback trigger.

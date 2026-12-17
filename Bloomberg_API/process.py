@@ -58,6 +58,7 @@ def rec_events(
                         blpapi.Names.REQUEST_FAILURE,
                     ):
                         _mark_abnormal()
+                        return
     except GeneratorExit:
         _mark_abnormal()
         raise

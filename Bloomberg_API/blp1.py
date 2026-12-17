@@ -225,80 +225,85 @@ class BloombergApi(object):
 
             request.set(blpapi.Name("returnFieldDocumentation"), False)
 
-            self.session.sendRequest(request)
+            try:
+                self.session.sendRequest(request)
 
-            done = False
-            timeout_counts = 0
-            non_progress_counts = 0
+                done = False
+                timeout_counts = 0
+                non_progress_counts = 0
 
-            def _raise_timed_out() -> NoReturn:
-                # Stop discards abandoned events; failure must not mask timeout.
-                self._invalidate_and_stop("field search timeout")
-                raise ConnectionError("Field search timed out waiting for Bloomberg response")
+                def _raise_timed_out() -> NoReturn:
+                    # Stop discards abandoned events; failure must not mask timeout.
+                    self._invalidate_and_stop("field search timeout")
+                    raise ConnectionError("Field search timed out waiting for Bloomberg response")
 
-            while not done:
-                event = self.session.nextEvent(timeout=500)
-                eventType = event.eventType()
+                while not done:
+                    event = self.session.nextEvent(timeout=500)
+                    eventType = event.eventType()
 
-                if eventType == blpapi.Event.TIMEOUT:
-                    timeout_counts += 1
-                    if timeout_counts > 20:
-                        _raise_timed_out()
-                    continue
+                    if eventType == blpapi.Event.TIMEOUT:
+                        timeout_counts += 1
+                        if timeout_counts > 20:
+                            _raise_timed_out()
+                        continue
 
-                if eventType == blpapi.Event.REQUEST_STATUS:
-                    request_failed = False
-                    for msg in event:
-                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
-                            # Request has failed, exit
-                            print(msg)
+                    if eventType == blpapi.Event.REQUEST_STATUS:
+                        request_failed = False
+                        for msg in event:
+                            if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                                # Request has failed, exit
+                                print(msg)
 
-                            done = True
-                            request_failed = True
-                            self._mark_invalidated()
-                            break
-                    if not request_failed:
+                                done = True
+                                request_failed = True
+                                self._mark_invalidated()
+                                break
+                        if not request_failed:
+                            non_progress_counts += 1
+                            if non_progress_counts > 20:
+                                _raise_timed_out()
+
+                    elif (
+                        eventType == blpapi.Event.PARTIAL_RESPONSE
+                        or eventType == blpapi.Event.RESPONSE
+                    ):
+                        if eventType == blpapi.Event.PARTIAL_RESPONSE:
+                            non_progress_counts = 0
+                        for msg in event:
+                            fields = msg["fieldData"]
+                            for field in fields:
+                                fieldId = field["id"]
+                                if "fieldInfo" in field:
+                                    fieldInfo = field["fieldInfo"]
+                                    # fieldMnemonic = fieldInfo["mnemonic"]
+                                    # fieldDesc = fieldInfo["description"]
+
+                                    cat_objs = fieldInfo["categoryName"]
+                                    categs = []
+                                    for categ in cat_objs:
+                                        categs.append(categ)
+
+                                    row = {
+                                        "fieldId": fieldId,
+                                        "mnemonic": fieldInfo["mnemonic"],
+                                        "description": fieldInfo["description"],
+                                        "categoryName": categs,
+                                    }
+                                    rows.append(row)
+                                else:
+                                    errorMsg = field["fieldError"]["message"]
+                                    print(f" ERROR: {fieldId} - {errorMsg}")
+                                    row = {"fieldId": fieldId, "errorMsg": errorMsg}
+                                    rows.append(row)
+                    else:
                         non_progress_counts += 1
                         if non_progress_counts > 20:
                             _raise_timed_out()
-
-                elif (
-                    eventType == blpapi.Event.PARTIAL_RESPONSE or eventType == blpapi.Event.RESPONSE
-                ):
-                    if eventType == blpapi.Event.PARTIAL_RESPONSE:
-                        non_progress_counts = 0
-                    for msg in event:
-                        fields = msg["fieldData"]
-                        for field in fields:
-                            fieldId = field["id"]
-                            if "fieldInfo" in field:
-                                fieldInfo = field["fieldInfo"]
-                                # fieldMnemonic = fieldInfo["mnemonic"]
-                                # fieldDesc = fieldInfo["description"]
-
-                                cat_objs = fieldInfo["categoryName"]
-                                categs = []
-                                for categ in cat_objs:
-                                    categs.append(categ)
-
-                                row = {
-                                    "fieldId": fieldId,
-                                    "mnemonic": fieldInfo["mnemonic"],
-                                    "description": fieldInfo["description"],
-                                    "categoryName": categs,
-                                }
-                                rows.append(row)
-                            else:
-                                errorMsg = field["fieldError"]["message"]
-                                print(f" ERROR: {fieldId} - {errorMsg}")
-                                row = {"fieldId": fieldId, "errorMsg": errorMsg}
-                                rows.append(row)
-                else:
-                    non_progress_counts += 1
-                    if non_progress_counts > 20:
-                        _raise_timed_out()
-                if eventType == blpapi.Event.RESPONSE:
-                    done = True
+                    if eventType == blpapi.Event.RESPONSE:
+                        done = True
+            except BaseException:
+                self._mark_invalidated()
+                raise
         return rows
 
     def get_field_data(

@@ -425,6 +425,10 @@ class BloombergApi(object):
                 self._mark_invalidated()
             logger.exception("Error while getting field data")
             raise ConnectionError("Failed to retrieve field data from Bloomberg") from e
+        except BaseException:
+            if not completed:
+                self._mark_invalidated()
+            raise
 
     def get_bulk_data(
         self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
@@ -479,6 +483,10 @@ class BloombergApi(object):
                 self._mark_invalidated()
             logger.exception("Error while getting bulk data")
             raise ConnectionError("Failed to retrieve bulk data from Bloomberg") from e
+        except BaseException:
+            if not completed:
+                self._mark_invalidated()
+            raise
 
     def get_historical_data(
         self,
@@ -595,6 +603,9 @@ class BloombergApi(object):
             self._mark_invalidated()
             logger.exception("Error while getting historical data")
             raise ConnectionError("Failed to retrieve historical data from Bloomberg") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
 
         if df:
             res: Any = pd.DataFrame(items)
@@ -802,6 +813,9 @@ class BloombergApi(object):
             self._mark_invalidated()
             logger.exception("Error while executing BQL query")
             raise ConnectionError("Failed to execute BQL query") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
 
 
 class ApiBB(BloombergApi):

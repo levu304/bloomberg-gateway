@@ -2855,6 +2855,104 @@ def test_pooled_historical_abort_stop_failure_stays_quarantined_after_cleanup_co
     pool.shutdown()
 
 
+@pytest.mark.parametrize("method", ["get_field_data", "get_bulk_data"])
+def test_pooled_reference_interrupt_at_send_discards_session(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    first = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE, [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])]
+            )
+        ],
+        send_error=KeyboardInterrupt(),
+    )
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE, [_ref_message("ACB VN Equity", [el("PX_LAST", 10.5)])]
+            )
+        ]
+    )
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt):
+            getattr(api, method)(["ACB VN Equity"], ["PX_LAST"])
+        assert api.invalidated is True
+        assert created == [first]
+    assert first.stop_calls == 1
+    with pool.acquire() as api:
+        result = getattr(api, method)(["ACB VN Equity"], ["PX_LAST"])
+    assert created == [first, second]
+    assert result[0]["ticker"] == "ACB VN Equity"
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["historical", "bql"])
+def test_pooled_interrupt_during_receive_discards_session(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    if operation == "historical":
+        queued = _historical_response_event("2024-01-02")
+        fresh = _historical_response_event("2024-01-03")
+
+        def call(api: Any) -> Any:
+            return api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    else:
+        queued = ScriptedEvent(
+            blpapi.Event.RESPONSE,
+            [_bql_message({"last_price": {"valuesColumn": {"values": [10.5]}}})],
+        )
+        fresh = ScriptedEvent(
+            blpapi.Event.RESPONSE,
+            [_bql_message({"last_price": {"valuesColumn": {"values": [42]}}})],
+        )
+
+        def call(api: Any) -> Any:
+            return api.get_bql_data(expression="get(id)")
+
+    first = ScriptedSession([queued], next_error=KeyboardInterrupt())
+    second = ScriptedSession([fresh])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt):
+            call(api)
+        assert api.invalidated is True
+        assert created == [first]
+        assert first.next_event_timeouts == [500]
+    assert first.stop_calls == 1
+    with pool.acquire() as api:
+        result = call(api)
+    assert created == [first, second]
+    if operation == "historical":
+        assert "2024-01-03" in {str(row["date"])[:10] for row in result}
+    else:
+        assert result == {"Last Price": [42]}
+    pool.shutdown()
+
+
+def test_pooled_interrupt_with_unconfirmed_stop_is_quarantined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(
+        [_historical_response_event("2024-01-02")],
+        next_error=KeyboardInterrupt(),
+        stop_result=False,
+    )
+    second = ScriptedSession([_historical_response_event("2024-01-03")])
+    pool, created = _one_slot_pool(monkeypatch, [first, second])
+    with pool.acquire() as api:
+        with pytest.raises(KeyboardInterrupt):
+            api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+        assert api.invalidated is True
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    assert created == [first]
+    pool.shutdown()
+
+
 # --- blp1 BQL -------------------------------------------------------------------
 
 

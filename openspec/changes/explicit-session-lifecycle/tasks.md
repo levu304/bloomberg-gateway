@@ -69,3 +69,8 @@
 - [x] 12.3 Add one-slot receive-abort regressions for field search and the shared historical/BQL reader. Cover `False` and exception on the first stop followed by successful cleanup. Assert the original error, quarantine, checkout exhaustion, and no replacement.
 - [x] 12.4 Retain the unconfirmed receive-abort stop outcome through lease release. Use the existing quarantine mechanism, preserve standalone stop retries, and keep native cleanup outside the pool lock.
 - [x] 12.5 Run the new regression cases, existing refresh and shutdown tests, and the fake-backed suite. Record results before requesting review.
+
+## 13. PR #74 interruption follow-up
+- [x] 13.1 Add one-slot regressions for an interruption after field/bulk native send submission and during historical/BQL receive. Assert the original interruption propagates unchanged, unread events do not reach the next borrower, and confirmed stop permits a fresh checkout. Cover unconfirmed stop and assert quarantine prevents replacement.
+- [x] 13.2 Invalidate on interruptions from send attempt through final response processing. Preserve existing ordinary exception handling and keep healthy sessions reusable after unrelated errors outside that window.
+- [x] 13.3 Run the new regressions and fake-backed suite. Record results before requesting review.

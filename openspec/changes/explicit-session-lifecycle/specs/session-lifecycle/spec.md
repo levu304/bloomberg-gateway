@@ -57,6 +57,12 @@ After an incomplete receive or a session failure that leaves reuse uncertain, th
 - **THEN** the original error propagates and the pool does not return that session to idle
 - **AND** replacement requires confirmed stop and does not consume the abandoned response
 
+#### Scenario: Interruption before final response processing completes
+- **GIVEN** a pooled synchronous request has begun its native send attempt
+- **WHEN** an interruption such as `KeyboardInterrupt` escapes during send, receive, or parsing before final response processing completes
+- **THEN** the gateway SHALL invalidate the session and propagate the original interruption unchanged
+- **AND** the pool SHALL NOT return the session to idle; it SHALL permit replacement only after confirmed stop and SHALL quarantine the slot if stop is unconfirmed
+
 #### Scenario: Terminal reference event ends the read
 - **WHEN** a field or bulk reader sees `REQUEST_FAILURE`, `SESSION_TERMINATED`, or `SESSION_STARTUP_FAILURE` before the final response
 - **THEN** the reader invalidates the session and ends iteration without another event poll

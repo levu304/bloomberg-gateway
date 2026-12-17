@@ -1,0 +1,56 @@
+# Design
+
+## Context
+
+See `proposal.md` for motivation. The gateway creates an `ApiBB` per route. The synchronous readers in `Bloomberg_API/blp1.py` and `Bloomberg_API/process.py` consume responses from the session queue without routing them by request ID. The production entrypoint serves 27 threads. Intraday fetches use separate callback sessions in `Bloomberg_API/async_handler.py`.
+
+## Goals / Non-Goals
+
+**Goals:** Keep one consumer per synchronous session; separate request ownership from session ownership; preserve the HTTP and timeout contracts.
+
+**Non-Goals:** Multiplex one session, cap intraday fan-out, change report assembly, or redesign request deadlines.
+
+## Decisions
+
+### One pool per serving process
+
+```text
+HTTP callers
+    |
+    v
++-- Gateway process --------------------------------------------------+
+| Routes / stock report                                               |
+|   | synchronous calls              | awaited tick/bar work         |
+|   v                                v                               |
+| Exclusive lease pool               Per-fetch intraday handlers      |
+|   |                                |                               |
+| Synchronous BloombergApi sessions  Separate callback sessions       |
++---|--------------------------------|-------------------------------+
+    v                                v
+    Bloomberg Desktop API            Bloomberg Desktop API (same host)
+```
+
+The process owns one lazy pool. An exclusive lease covers the complete synchronous send/receive exchange. `/getInfo` holds a route-scoped lease in this first version; index intraday routes end their lookup lease before fan-out. Direct intraday routes keep their current transient wrapper, explicitly closed by its owner; the pool cap does not cover that unstarted wrapper or active intraday sessions. Choose a pool over a singleton lock to avoid serializing all synchronous work, and over demultiplexing to retain existing response readers.
+
+### Release based on request completion, not HTTP outcome
+
+Return a session only if every sent request ended cleanly and no session failure invalidated it. A pre-send validation failure does not poison a healthy session. An unconfirmed terminal event, parse or transport interruption after send, or detected session termination invalidates the session. Existing field search and historical/BQL abort paths still stop before raising. Add an abnormal-completion hook to the pooled field and bulk paths in `rec_events`; preserve collected rows and existing return shapes. Do not infer health from a returned list or caught exception. If a composite operation proceeds, it must obtain a fresh session before another send. Preserve the existing service-open error result; no auto-retry of a sent request.
+
+Use a fresh native session after stop, not restart-in-place. Bloomberg's [Session reference](https://bloomberg.github.io/blpapi-docs/python/3.25.7/_autosummary/blpapi.Session.html) documents a one-start limit; the repo pins a newer SDK, so verify the deployed runtime contract during rollout. Standalone wrappers keep explicit close plus a guarded finalizer for legacy callers; pooled ownership never depends on finalization.
+
+### Small, bounded coordination surface
+
+Use one process-local condition and idle collection. Track reservations, leases, idle entries, and quarantined slots under the condition. Do not run native start/stop or read events while holding the pool lock. Use one monotonic deadline for waiting on capacity; it is not an SDK startup or request deadline. Release once, even when constructor, body, or cleanup fails. A reserved slot returns to capacity if no native session was created. A failed or unconfirmed stop quarantines the slot rather than allowing a replacement to exceed the cap. Log quarantine and require process restart to recover that capacity.
+
+Use `BLOOMBERG_SYNC_POOL_SIZE` (positive integer; default `2`) and `BLOOMBERG_SYNC_POOL_WAIT_SECONDS` (positive finite seconds; default `1`). Follow existing environment precedence. Checkout raises `ConnectionError` inside existing route error boundaries. Pool shutdown is explicit from the serving lifecycle: reject new acquisitions, wake waiters, stop idle sessions, and dispose of active leases on return. Wire orderly termination for the deployed entrypoint; an exit hook alone is not the shutdown contract.
+
+## Risks / Trade-offs
+
+- Slow requests and report work can occupy slots. Measure checkout wait, saturation, and `/getInfo` lease time before changing scope or defaults.
+- A stop failure reduces capacity. Log the cause and alert operators during rollout; do not reuse the session or hide a primary request error.
+- Synchronous lookup and checkout can hold an async route's thread. Keep leases out of intraday awaits and measure contention; do not introduce a dispatcher or executor redesign here.
+- A process cap is not a terminal-wide cap. Count serving processes and existing intraday fan-out before tuning. Forced process kill cannot guarantee cleanup.
+
+## Migration Plan
+
+No data migration. Validate fake-backed isolation and shutdown first, then compare cold and warm latency, session counts, and checkout saturation against the current gateway on an authorized Bloomberg terminal. Verify orderly termination in the deployed process model. Tune settings only from observed terminal headroom. Roll back by redeploying the prior version; setting pool size to one serializes work and is not rollback.

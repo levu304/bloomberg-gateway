@@ -1,0 +1,27 @@
+# Proposal
+
+## Why
+
+Gateway routes depend on garbage collection to stop synchronous Bloomberg sessions, and cleanup can raise after failed construction. Issue #16 also identifies session accumulation under load; bounded reuse addresses that risk without creating a session for each synchronous request.
+
+## What Changes
+
+- Give the gateway explicit ownership of a bounded, per-process pool of synchronous sessions. Lease each session exclusively, reuse it only when safe, and stop discarded and shutdown sessions deterministically.
+- Replace issue #16's stop-after-each-request criterion with exclusive bounded reuse and deterministic disposal. Retain safe cleanup after failed construction and regression coverage for repeated route calls.
+- Preserve existing field and bulk results on incomplete responses, but invalidate the abandoned session before any subsequent request can use it.
+- Keep per-fetch intraday session ownership unchanged. Index intraday routes lease a synchronous session only for member lookup.
+- Expose pool size and checkout wait settings. Preserve existing HTTP contracts; report checkout exhaustion through the route's existing connection-error handling.
+
+## Capabilities
+
+### New Capabilities
+
+- `session-lifecycle`: Exclusive leases, safe reuse, bounded checkout, and deterministic cleanup of synchronous gateway sessions.
+
+### Modified Capabilities
+
+None. Existing request timeout, validation, and environment-selection requirements still apply.
+
+## Impact
+
+Gateway route wiring, `BloombergApi`/`ApiBB`, reference event consumption, startup and shutdown wiring, runtime documentation, and fake-session tests. No new dependency, shared intraday session, request demultiplexer, or standalone script migration.

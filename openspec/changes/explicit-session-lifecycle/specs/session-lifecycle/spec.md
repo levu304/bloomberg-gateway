@@ -60,3 +60,29 @@ The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessi
 #### Scenario: Partial construction
 - **WHEN** wrapper construction fails before a session is assigned
 - **THEN** cleanup does not raise and the failed construction does not reserve capacity indefinitely
+
+#### Scenario: Pooled construction fails after native session creation
+- **WHEN** pooled construction fails after a native session was created and its stop cannot be confirmed
+- **THEN** the reserved slot is quarantined instead of returning to capacity
+
+### Requirement: Failed session start discards the native session
+The gateway SHALL mark a session unusable when its native start raises or reports not started, and SHALL NOT return it to idle or reuse it for a later request.
+
+#### Scenario: Failed start is not reused
+- **WHEN** starting a native session raises or reports not started during checkout
+- **THEN** checkout reports the existing connection error and a later checkout uses a fresh native session
+
+#### Scenario: Failed start cleanup cannot confirm stop
+- **WHEN** cleanup after a failed start cannot confirm the native stop
+- **THEN** the slot is quarantined rather than returned to capacity
+
+### Requirement: Unconfirmed stop blocks replacement
+When a session must be replaced after invalidation or stop, the gateway SHALL create the replacement only after the old native session's stop is confirmed. An unconfirmed stop SHALL leave the session unusable and quarantine its slot.
+
+#### Scenario: Refresh stop fails
+- **WHEN** an invalidated session's stop raises or reports failure during replacement
+- **THEN** no replacement session is created and the slot is quarantined
+
+#### Scenario: Confirmed refresh
+- **WHEN** the invalidated session's stop is confirmed
+- **THEN** a fresh native session starts for the next request

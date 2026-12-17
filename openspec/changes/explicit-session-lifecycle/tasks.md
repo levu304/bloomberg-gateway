@@ -4,11 +4,13 @@
 
 - [x] 1.1 Add explicit wrapper cleanup, guarded finalization, and fresh native sessions after invalidation. Replace GC-dependent expectations in `tests/test_core.py` with checks for repeated close, never-started cleanup, partial construction, and stop failures without error masking.
 - [x] 1.2 Track confirmed completion across pooled synchronous readers, including the field/bulk `rec_events` paths. Preserve existing results and timeout errors; scripted tests must show that timeout, terminal session failure, and interrupted parsing cannot pass abandoned events to a later call, including a chained index request.
+- [x] 1.3 Mark a session invalidated when native start raises or reports not started, and require a confirmed stop before creating a replacement after invalidation. Add scripted tests for pooled reuse after failed start and refresh stop failure.
 
 ## 2. Pool and settings
 
 - [x] 2.1 Add the lazy, exclusive pool with bounded waits and shutdown. Use fake sessions and synchronized threads to verify reuse, capacity under contention, checkout timeout, factory failure, single release, shutdown races, and quarantine on failed stop.
 - [x] 2.2 Resolve and document both pool settings in the environment example and runtime docs. Test missing, valid, and invalid settings and verify module imports start no Bloomberg sessions.
+- [x] 2.3 Carry factory-failure stop confirmation to pool accounting so unconfirmed cleanup after native session creation quarantines the slot. Add pool tests.
 
 ## 3. Gateway integration
 

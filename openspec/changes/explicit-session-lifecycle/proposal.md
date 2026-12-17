@@ -10,6 +10,7 @@ Gateway routes depend on garbage collection to stop synchronous Bloomberg sessio
 - Replace issue #16's stop-after-each-request criterion with exclusive bounded reuse and deterministic disposal. Retain safe cleanup after failed construction and regression coverage for repeated route calls.
 - Preserve existing field and bulk results on incomplete responses, but invalidate the abandoned session before any subsequent request can use it.
 - Keep per-fetch intraday session ownership unchanged. Index intraday routes lease a synchronous session only for member lookup.
+- Keep stock report leases scoped to Bloomberg calls, and validate missing index arguments before checkout. Keep forwarded request options separate from internal receive controls.
 - Expose pool size and checkout wait settings. Preserve existing HTTP contracts; report checkout exhaustion through the route's existing connection-error handling.
 
 ## Capabilities

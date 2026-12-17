@@ -11,6 +11,7 @@ def rec_events(
     session: blpapi.Session,
     func: Callable[..., Iterator[Any]],
     on_abnormal: Optional[Callable[[], None]] = None,
+    /,
     **kwargs: Any,
 ) -> Iterator[Any]:
     """

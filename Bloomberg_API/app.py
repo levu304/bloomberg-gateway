@@ -27,6 +27,21 @@ env = resolve_env(config)
 app = Flask(__name__)
 
 
+class _LeaseApiProxy:
+    """Each Bloomberg call leases separately, so report awaits hold no slot."""
+
+    def __init__(self, pool: SessionPool) -> None:
+        self._pool = pool
+
+    def get_bql_data(self, *args: Any, **kwargs: Any) -> Any:
+        with self._pool.acquire() as api:
+            return api.get_bql_data(*args, **kwargs)
+
+    def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+        with self._pool.acquire() as api:
+            return api.get_field_data(*args, **kwargs)
+
+
 def _create_pooled_api() -> ApiBB:
     api = ApiBB()
     try:
@@ -228,6 +243,8 @@ def get_historical_data_by_index() -> Response:
     end_date = request.args.get("end_date", type=str)
     adjust = request.args.get("adjust", type=str, default=None)
 
+    if not indices:
+        return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
             return jsonify(
@@ -257,6 +274,8 @@ def get_field_data_by_index() -> Response:
     }
 
     # Call the method with all parameters
+    if not indices:
+        return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
             return jsonify(
@@ -279,6 +298,8 @@ def get_bulk_data_by_index() -> Response:
     }
 
     # Call the method with all parameters
+    if not indices:
+        return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
             return jsonify(
@@ -379,9 +400,8 @@ def get_ticker_vwap_by_time(ticker: str) -> Response:
 @app.route("/getInfo", methods=["GET"])
 async def get_stock_info() -> Response:
     try:
-        with session_pool.acquire() as api:
-            report_generator = StockInfoReportGenerator(api)
-            return jsonify(await report_generator.generate_stock_info_report())
+        report_generator = StockInfoReportGenerator(_LeaseApiProxy(session_pool))
+        return jsonify(await report_generator.generate_stock_info_report())
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:

@@ -1,11 +1,14 @@
+import asyncio
 import threading
 from collections.abc import Iterator
 from typing import Any, ClassVar
 
 import app as app_module
+import pandas as pd
 import pytest
 from flask.testing import FlaskClient
 from session_pool import SessionPool
+from stock_info_1 import StockInfoReportGenerator
 from utils import resolve_pool_settings
 
 
@@ -516,6 +519,176 @@ def test_index_intraday_missing_indices_rejected_before_checkout(
     assert response.get_json() == "Please provide index(es)!"
     assert FakeApiBB.instances == []
     assert pool.slots_used == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/getIndexHistorical?fields=PX_LAST&start_date=20240101&end_date=20240102",
+        "/getIndexField?fields=PX_LAST",
+        "/getIndexBulk?fields=PX_LAST",
+    ],
+)
+def test_sync_index_missing_indices_rejected_before_checkout_when_pool_unavailable(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    checkout_calls: list[int] = []
+    original_acquire = pool.acquire
+
+    def counting_acquire(*args: Any, **kwargs: Any) -> Any:
+        checkout_calls.append(1)
+        return original_acquire(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "acquire", counting_acquire)
+    lease = pool.acquire()
+    second = pool.acquire()
+    checkout_calls.clear()
+    try:
+        response = client.get(path)
+    finally:
+        lease.release()
+        second.release()
+    assert response.status_code == 200
+    assert response.get_json() == "Please provide index(es)!"
+    assert checkout_calls == []
+
+
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        (
+            "/getIndexField?indices=VNINDEX&fields=PX_LAST&on_abnormal=forwarded",
+            "get_field_data_by_index",
+        ),
+        (
+            "/getIndexBulk?indices=VNINDEX&fields=PX_LAST&on_abnormal=forwarded",
+            "get_bulk_data_by_index",
+        ),
+    ],
+)
+def test_index_reference_forwarded_on_abnormal_returns_normal_and_reuses_pool(
+    client: FlaskClient, path: str, method: str
+) -> None:
+    pool: SessionPool = app_module.session_pool
+    for _ in range(2):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.get_json() == {"method": method}
+    assert len(FakeApiBB.instances) == 1
+    assert pool.idle_count == 1
+
+
+def _report_field_rows() -> list[dict[str, Any]]:
+    return [
+        {
+            "ticker": "ACB VN Equity",
+            "MARKET_STATUS": "ACTV",
+            "NAME": "Asia Commercial Bank",
+            "LISTING_DATE": "2000-01-01",
+            "ID_ISIN": "ISIN-ACB",
+            "FISN": "ACB Fisn",
+            "EXCH_CODE": "HCM CITY EXCH",
+            "ISSUE_DT": "",
+            "MATURITY": "",
+        },
+        {
+            "ticker": "BOND1",
+            "MARKET_STATUS": None,
+            "NAME": "",
+            "LISTING_DATE": "2010-01-01",
+            "ID_ISIN": "ISIN-BOND",
+            "FISN": "BondCo Ltd",
+            "EXCH_CODE": "HANOI",
+            "ISSUE_DT": "",
+            "MATURITY": "2030-01-01",
+        },
+    ]
+
+
+def test_get_info_releases_bond_lease_while_fireant_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bond_done = threading.Event()
+    allow_fireant = threading.Event()
+
+    class ReportApiBB(FakeApiBB):
+        def get_bql_data(self, *args: Any, **kwargs: Any) -> Any:
+            bond_done.set()
+            return [{"ID": "BOND1"}]
+
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            return _report_field_rows()
+
+    async def blocked_stock_info(self: Any, session: Any) -> pd.DataFrame:
+        while not allow_fireant.is_set():
+            await asyncio.sleep(0.01)
+        return pd.DataFrame([{"symbol": "ACB", "exchange": "HSX", "ID": "ACB VN Equity"}])
+
+    monkeypatch.setattr(app_module, "ApiBB", ReportApiBB)
+    monkeypatch.setattr(StockInfoReportGenerator, "get_stock_cw_info", blocked_stock_info)
+    pool = _install_test_pool(monkeypatch, size=1)
+    result: dict[str, Any] = {}
+
+    def run_request() -> None:
+        with app_module.app.test_client() as test_client:
+            response = test_client.get("/getInfo")
+            result["status"] = response.status_code
+            result["json"] = response.get_json()
+
+    thread = threading.Thread(target=run_request)
+    thread.start()
+    try:
+        assert bond_done.wait(timeout=5)
+        with pool.acquire() as api:
+            assert api is FakeApiBB.instances[0]
+    finally:
+        allow_fireant.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result["status"] == 200
+    by_symbol = {record["Symbol"]: record for record in result["json"]}
+    assert set(by_symbol) == {"ACB", "BOND1"}
+    assert by_symbol["ACB"]["Exchange"] == "HSX"
+    assert by_symbol["ACB"]["Min Qty"] == 100
+    assert by_symbol["ACB"]["Company Name"] == "Asia Commercial Bank"
+    assert by_symbol["BOND1"]["Exchange"] == "HNX"
+    assert by_symbol["BOND1"]["Company Name"] == "BondCo Ltd"
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("fail_at", ["bond", "field"])
+def test_get_info_releases_lease_on_bloomberg_error(
+    monkeypatch: pytest.MonkeyPatch, fail_at: str
+) -> None:
+    class FailingReportApiBB(FakeApiBB):
+        def get_bql_data(self, *args: Any, **kwargs: Any) -> Any:
+            if fail_at == "bond":
+                self.invalidated = True
+                raise ConnectionError("bond boom")
+            return [{"ID": "BOND1"}]
+
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            if fail_at == "field":
+                self.invalidated = True
+                raise ConnectionError("field boom")
+            return _report_field_rows()
+
+    async def instant_stock_info(self: Any, session: Any) -> pd.DataFrame:
+        return pd.DataFrame([{"symbol": "ACB", "exchange": "HSX", "ID": "ACB VN Equity"}])
+
+    monkeypatch.setattr(app_module, "ApiBB", FailingReportApiBB)
+    monkeypatch.setattr(StockInfoReportGenerator, "get_stock_cw_info", instant_stock_info)
+    pool = _install_test_pool(monkeypatch, size=1)
+    with app_module.app.test_client() as test_client:
+        response = test_client.get("/getInfo")
+    assert response.status_code == 200
+    assert response.get_json() == f"{fail_at} boom"
+    assert FakeApiBB.instances[0].closed is True
+    assert pool.slots_used == 0
+    with pool.acquire() as api:
+        assert api is not FakeApiBB.instances[0]
+    pool.shutdown()
 
 
 def test_above_timeout_wait_fallback_exhaustion_uses_connection_error_path(

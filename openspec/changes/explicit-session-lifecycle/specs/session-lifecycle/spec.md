@@ -60,13 +60,32 @@ Direct tick and bar fetches SHALL NOT acquire a synchronous pool slot. Index tic
 - **WHEN** index membership lookup completes and per-ticker work is still running
 - **THEN** the synchronous lookup slot is available to other callers
 
-#### Scenario: Index intraday request omits indices
-- **WHEN** `/getIndexBar` or `/getIndexTick` receives no `indices` values
-- **THEN** the route returns the existing JSON string `Please provide index(es)!` without attempting checkout or starting intraday work
-
 #### Scenario: Released lookup wrapper is not reused by fan-out
 - **WHEN** index membership lookup completes and intraday fan-out starts
 - **THEN** the pooled wrapper remains available for other checkouts and fan-out does not depend on that wrapper staying idle or healthy
+
+### Requirement: Index validation precedes checkout
+The gateway SHALL reject missing `indices` values before attempting session checkout on all index routes that accept that query parameter.
+
+#### Scenario: Missing indices with no pool capacity
+- **GIVEN** no pool slot is available
+- **WHEN** `/getIndexHistorical`, `/getIndexField`, `/getIndexBulk`, `/getIndexBar`, or `/getIndexTick` receives no `indices` values
+- **THEN** the route returns HTTP 200 with the JSON string `Please provide index(es)!`, without attempting checkout or starting fan-out
+
+### Requirement: Forwarded options do not override receive controls
+Forwarded reference request options SHALL NOT bind or collide with internal receive controls. The gateway SHALL preserve existing handling of those options.
+
+#### Scenario: Forwarded option matches the abnormal-completion hook name
+- **WHEN** `/getIndexField` or `/getIndexBulk` forwards an `on_abnormal` query option with otherwise valid inputs and Bloomberg returns a complete response
+- **THEN** the route returns the normal result without a receive argument error or invalidating the session because of that option
+
+### Requirement: Stock report leases cover only Bloomberg work
+`/getInfo` SHALL acquire a lease for each synchronous Bloomberg call and release it when that call completes or raises. The report SHALL NOT hold a lease while awaiting FireAnt or processing results outside those calls.
+
+#### Scenario: FireAnt remains pending after bond lookup
+- **GIVEN** the pool has one slot and the stock report's Bloomberg bond lookup has completed
+- **WHEN** the FireAnt response is still pending
+- **THEN** another caller can acquire the slot before the report resumes
 
 ### Requirement: Session cleanup has an explicit owner
 The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessions, and dispose of active sessions on return without interrupting their owners. Cleanup SHALL be idempotent and safe after partial construction. Cleanup failures SHALL be logged without replacing the original result or error. A native stop is confirmed only when it returns true without raising; an exception or false return is an unconfirmed stop.

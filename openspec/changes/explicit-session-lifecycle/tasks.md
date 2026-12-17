@@ -28,3 +28,10 @@
 - [x] 5.1 Reject lease handoff when shutdown closes the pool during native creation. Test with a blocked factory and start shutdown before unblocking it. Verify no lease or request escapes, confirmed stop frees the reservation, and a false return or exception quarantines the slot. Retain active-lease shutdown coverage.
 - [x] 5.2 Restore missing-`indices` validation before checkout for `/getIndexBar` and `/getIndexTick`. Test both routes for the exact existing JSON error, with no checkout or fan-out.
 - [x] 5.3 Reject wait settings above `threading.TIMEOUT_MAX`. Test that the limit is accepted, an above-limit value falls back to one second, and checkout exhaustion with the fallback takes the existing connection-error path. Rerun the fake-backed quality gates after 5.1-5.3 are implemented.
+
+## 6. PR #68 review follow-ups
+
+- [x] 6.1 Isolate the internal abnormal-completion hook from forwarded reference options. Test both synchronous index reference routes with `on_abnormal` supplied, complete fake responses, and verify normal results and healthy pool reuse. Retain abnormal receive coverage.
+- [x] 6.2 Validate missing `indices` before checkout on the three synchronous index routes. Test exact status and JSON body with an unavailable pool and assert checkout is never called. Retain intraday validation coverage.
+- [x] 6.3 Narrow `/getInfo` leases to its bond and reference Bloomberg calls. With a one-slot fake pool and a blocked FireAnt response, verify another request can acquire the slot after bond lookup. Verify lease release on Bloomberg errors and preserve existing successful report output.
+- [x] 6.4 Run the fake-backed quality gates after 6.1-6.3 and record results before requesting review.

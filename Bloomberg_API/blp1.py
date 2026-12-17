@@ -355,9 +355,7 @@ class BloombergApi(object):
             current_batch = []
             batch_frames = []
 
-            for entry in rec_events(
-                self.session, func=process_ref, on_abnormal=self._mark_invalidated, **kwargs
-            ):
+            for entry in rec_events(self.session, process_ref, self._mark_invalidated, **kwargs):
                 current_batch.append(entry)
                 if len(current_batch) >= batch_size:
                     batch_frames.append(pd.DataFrame(current_batch))
@@ -428,9 +426,7 @@ class BloombergApi(object):
         completed = False
         try:
             self.session.sendRequest(req)
-            res = list(
-                rec_events(self.session, process_ref, on_abnormal=self._mark_invalidated, **kwargs)
-            )
+            res = list(rec_events(self.session, process_ref, self._mark_invalidated, **kwargs))
             completed = not self.invalidated
             return res
         except Exception as e:

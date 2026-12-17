@@ -499,7 +499,7 @@ def test_rec_events_partial_then_response_yields_both_and_stops() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="unseen")]),
         ]
     )
-    result = list(rec_events(cast(blpapi.Session, session), func=_payloads))
+    result = list(rec_events(cast(blpapi.Session, session), _payloads))
     assert result == ["partial-1", "final"]
     assert len(session.queue) == 1
 
@@ -508,7 +508,7 @@ def test_rec_events_more_than_20_timeouts_terminates_without_hanging() -> None:
     events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
     events.append(ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]))
     session = ScriptedSession(events)
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == []
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == []
     # Broke on the 21st consecutive timeout; later events stay queued.
     assert len(session.queue) == 5
 
@@ -524,7 +524,7 @@ def test_rec_events_non_response_non_timeout_consumed_and_continues() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="final")]),
         ]
     )
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == [
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == [
         "partial",
         "final",
     ]
@@ -542,7 +542,7 @@ def test_rec_events_session_terminated_message_ends_iteration_without_poll() -> 
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
         ]
     )
-    assert list(rec_events(cast(blpapi.Session, session), func=_payloads)) == []
+    assert list(rec_events(cast(blpapi.Session, session), _payloads)) == []
     assert session.next_event_timeouts == [500]
     assert len(session.queue) == 1
 
@@ -557,9 +557,7 @@ def test_rec_events_clean_response_does_not_call_on_abnormal() -> None:
     session = ScriptedSession(
         [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="ok")])]
     )
-    assert list(
-        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
-    ) == ["ok"]
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["ok"]
     assert calls == []
 
 
@@ -571,9 +569,7 @@ def test_rec_events_timeout_calls_on_abnormal_and_preserves_partial() -> None:
         ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
     ]
     session = ScriptedSession(events)
-    assert list(
-        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
-    ) == ["partial"]
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
     assert calls == [True]
 
 
@@ -588,7 +584,7 @@ def test_rec_events_parse_failure_calls_on_abnormal_and_reraises() -> None:
         [ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="x")])]
     )
     with pytest.raises(RuntimeError, match="parse boom"):
-        list(rec_events(cast(blpapi.Session, session), func=bad_payloads, on_abnormal=on_abnormal))
+        list(rec_events(cast(blpapi.Session, session), bad_payloads, on_abnormal))
     assert calls == [True]
 
 
@@ -603,10 +599,7 @@ def test_rec_events_session_terminated_calls_on_abnormal() -> None:
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="after")]),
         ]
     )
-    assert (
-        list(rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal))
-        == []
-    )
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == []
     assert calls == [True]
     assert session.next_event_timeouts == [500]
     assert len(session.queue) == 1
@@ -631,9 +624,7 @@ def test_rec_events_terminal_event_ends_iteration_without_poll(
             ScriptedEvent(blpapi.Event.RESPONSE, [ScriptedMessage(py_value="late")]),
         ]
     )
-    assert list(
-        rec_events(cast(blpapi.Session, session), func=_payloads, on_abnormal=on_abnormal)
-    ) == ["partial"]
+    assert list(rec_events(cast(blpapi.Session, session), _payloads, on_abnormal)) == ["partial"]
     assert calls == [True]
     # No poll after the terminal event; the late RESPONSE stays unread.
     assert session.next_event_timeouts == [500, 500]
@@ -880,6 +871,46 @@ def test_index_field_chained_request_after_lookup_timeout_uses_fresh_session(
     ]
     assert created == [first, second]
     assert first.stop_calls == 1
+
+
+def test_index_field_forwarded_on_abnormal_option_does_not_break_complete_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[el("item", children=[el("Member Ticker and Exchange Code", "AAA")])],
+        is_array=True,
+    )
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("VNINDEX INDEX", [member_field])]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("AAA Equity", [el("PX_LAST", 7)])]),
+        ]
+    )
+    api = _make_apibb(monkeypatch, session)
+    result = api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"], on_abnormal="forwarded")
+    assert result == [{"ticker": "AAA Equity", "PX_LAST": 7.0}]
+    assert api.invalidated is False
+
+
+def test_index_bulk_forwarded_on_abnormal_option_does_not_break_complete_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member_field = el(
+        "INDX_MEMBERS",
+        children=[el("item", children=[el("Member Ticker and Exchange Code", "AAA")])],
+        is_array=True,
+    )
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("VNINDEX INDEX", [member_field])]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_ref_message("AAA Equity", [el("PX_LAST", 7)])]),
+        ]
+    )
+    api = _make_apibb(monkeypatch, session)
+    result = api.get_bulk_data_by_index(["VNINDEX"], ["PX_LAST"], on_abnormal="forwarded")
+    assert result == [{"ticker": "AAA Equity", "field": "PX_LAST", "value": 7}]
+    assert api.invalidated is False
 
 
 # --- blp1 field_search --------------------------------------------------------

@@ -98,10 +98,15 @@ class SessionPool:
 
     def acquire(self) -> Lease:
         deadline = time.monotonic() + self._wait_seconds
+        waited = False
         while True:
             with self._cond:
                 if self._closed:
                     raise ConnectionError("Bloomberg session pool is shut down")
+                # After any wait, the original deadline wins over a late
+                # wakeup: a capacity change is not a grant to an expired waiter.
+                if waited and time.monotonic() >= deadline:
+                    raise ConnectionError("Bloomberg session pool exhausted: no session available")
                 if self._idle:
                     return Lease(self, self._idle.pop())
                 if self._slots_used < self._size:
@@ -110,6 +115,7 @@ class SessionPool:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ConnectionError("Bloomberg session pool exhausted: no session available")
+                waited = True
                 self._cond.wait(remaining)
         try:
             api = self._factory()

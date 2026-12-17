@@ -21,6 +21,32 @@ class FakeApi:
         return self._close_ok
 
 
+class FakeClock:
+    """Controllable monotonic clock.
+
+    Signals on the second `monotonic()` call: a waiter calls it once for its
+    deadline and once inside the pool lock for the remaining wait, just
+    before it parks on the condition.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+        self.calls = 0
+        self._lock = threading.Lock()
+        self.waiter_parked = threading.Event()
+
+    def monotonic(self) -> float:
+        with self._lock:
+            self.calls += 1
+            if self.calls == 2:
+                self.waiter_parked.set()
+            return self.now
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self.now += seconds
+
+
 def test_pool_is_lazy_and_reuses_healthy_session() -> None:
     created: list[FakeApi] = []
 
@@ -83,6 +109,93 @@ def test_pool_capacity_under_thread_contention_and_checkout_timeout() -> None:
     for thread in threads:
         thread.join(timeout=5)
         assert not thread.is_alive()
+    pool.shutdown()
+
+
+def test_pool_expired_waiter_does_not_take_late_returned_idle_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock()
+    pool = SessionPool(FakeApi, size=1, wait_seconds=5)
+    holder = pool.acquire()
+    holder_api = holder.api
+    monkeypatch.setattr("session_pool.time.monotonic", clock.monotonic)
+    errors: list[BaseException] = []
+    leases: list[Any] = []
+
+    def acquire() -> None:
+        try:
+            leases.append(pool.acquire())
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    waiter = threading.Thread(target=acquire, daemon=True)
+    waiter.start()
+    # Acquiring the condition blocks until the waiter parks on it and
+    # releases it, so the release below cannot precede the wait.
+    assert clock.waiter_parked.wait(timeout=5)
+    with pool._cond:
+        release_thread = threading.Thread(target=holder.release, daemon=True)
+        release_thread.start()
+        clock.advance(10)
+    release_thread.join(timeout=5)
+    waiter.join(timeout=5)
+    assert not release_thread.is_alive()
+    assert not waiter.is_alive()
+    assert leases == []
+    assert [type(e) for e in errors] == [ConnectionError]
+    assert "pool exhausted" in str(errors[0])
+    assert pool.idle_count == 1
+    with pool.acquire() as api:
+        assert api is holder_api
+    pool.shutdown()
+    assert holder_api.close_calls == 1
+
+
+def test_pool_expired_waiter_does_not_reserve_late_freed_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        created.append(api)
+        return api
+
+    clock = FakeClock()
+    pool = SessionPool(factory, size=1, wait_seconds=5)
+    holder = pool.acquire()
+    holder_api = holder.api
+    monkeypatch.setattr("session_pool.time.monotonic", clock.monotonic)
+    errors: list[BaseException] = []
+    leases: list[Any] = []
+
+    def acquire() -> None:
+        try:
+            leases.append(pool.acquire())
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    waiter = threading.Thread(target=acquire, daemon=True)
+    waiter.start()
+    assert clock.waiter_parked.wait(timeout=5)
+    holder.invalidate()
+    with pool._cond:
+        release_thread = threading.Thread(target=holder.release, daemon=True)
+        release_thread.start()
+        clock.advance(10)
+    release_thread.join(timeout=5)
+    waiter.join(timeout=5)
+    assert not release_thread.is_alive()
+    assert not waiter.is_alive()
+    assert leases == []
+    assert [type(e) for e in errors] == [ConnectionError]
+    assert "pool exhausted" in str(errors[0])
+    assert created == [holder_api]
+    assert pool.slots_used == 0
+    with pool.acquire() as api:
+        assert api is not holder_api
+        assert created == [holder_api, api]
     pool.shutdown()
 
 

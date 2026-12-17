@@ -50,3 +50,8 @@
 ## 9. PR #71 review follow-up
 
 - [x] 9.1 Commit the lease grant under the same condition lock as the shutdown check in `SessionPool.acquire()`; keep native start and stop outside the lock. Add a synchronized test at the grant boundary, not only inside the factory. Verify that shutdown winning prevents checkout and preserves stop accounting, while the grant winning defers cleanup until release. Run the session pool tests.
+
+## 10. PR #72 review follow-up
+
+- [x] 10.1 In `SessionPool.acquire()`, enforce the original monotonic deadline after each condition wait and before taking an idle session or reserving capacity. Preserve the immediate checkout attempt, shutdown precedence, and factory execution outside the lock.
+- [x] 10.2 Add deterministic regression coverage for late return to idle and late release of capacity for creation. Advance a controlled clock past the deadline before the waiter rechecks capacity. Assert the existing exhaustion error and verify a later checkout can use the available capacity. Run the session pool tests before requesting review.

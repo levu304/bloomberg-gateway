@@ -32,6 +32,11 @@ The gateway SHALL default to two synchronous session slots per process and a one
 - **WHEN** no slot becomes available within the configured wait
 - **THEN** checkout fails without creating a session beyond capacity or sending a request
 
+#### Scenario: Capacity opens after the checkout deadline
+- **GIVEN** a checkout is waiting because the pool has no available slot
+- **WHEN** the checkout deadline expires before a session returns to idle or a slot becomes available for creation, and the waiting checkout observes that capacity after reacquiring the pool lock
+- **THEN** the waiting checkout SHALL fail through the existing pool-exhausted connection-error path without taking the idle session, reserving a slot, or sending a Bloomberg request
+
 #### Scenario: Settings absent or invalid
 - **WHEN** either setting is missing or invalid
 - **THEN** the gateway uses that setting's default without failing startup

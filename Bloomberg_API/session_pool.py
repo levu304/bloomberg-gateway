@@ -127,22 +127,23 @@ class SessionPool:
                     )
                 self._cond.notify_all()
             raise
+        # Commit the grant under the same lock as the shutdown check so
+        # shutdown either wins before the lease exists or loses to it.
         with self._cond:
-            closed = self._closed
-        if closed:
-            ok = _close(api)
-            with self._cond:
-                if ok:
-                    self._slots_used -= 1
-                else:
-                    self._quarantined += 1
-                    logger.error(
-                        "Bloomberg session slot quarantined after unconfirmed stop; "
-                        "restart required to recover capacity"
-                    )
-                self._cond.notify_all()
-            raise ConnectionError("Bloomberg session pool is shut down")
-        return Lease(self, api)
+            if not self._closed:
+                return Lease(self, api)
+        ok = _close(api)
+        with self._cond:
+            if ok:
+                self._slots_used -= 1
+            else:
+                self._quarantined += 1
+                logger.error(
+                    "Bloomberg session slot quarantined after unconfirmed stop; "
+                    "restart required to recover capacity"
+                )
+            self._cond.notify_all()
+        raise ConnectionError("Bloomberg session pool is shut down")
 
     def _release(self, lease: Lease) -> None:
         with self._cond:

@@ -3,7 +3,7 @@ import time
 from typing import Any
 
 import pytest
-from session_pool import SessionPool
+from session_pool import Lease, SessionPool
 from utils import resolve_pool_settings
 
 
@@ -238,6 +238,117 @@ def test_pool_shutdown_during_creation_rejects_lease_handoff(
     assert created[0].close_calls == 1
     assert pool.slots_used == expected_slots
     assert pool.quarantined_count == expected_quarantined
+
+
+@pytest.mark.parametrize(
+    ("close_kwargs", "expected_slots", "expected_quarantined"),
+    [
+        ({"close_ok": True}, 0, 0),
+        ({"close_ok": False}, 1, 1),
+        ({"close_raises": True}, 1, 1),
+    ],
+)
+def test_pool_shutdown_winning_at_grant_boundary_rejects_checkout(
+    close_kwargs: dict[str, Any], expected_slots: int, expected_quarantined: int
+) -> None:
+    factory_entered = threading.Event()
+    allow_factory_return = threading.Event()
+    created: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        factory_entered.set()
+        assert allow_factory_return.wait(timeout=5)
+        api = FakeApi(**close_kwargs)
+        created.append(api)
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    errors: list[BaseException] = []
+    leases: list[Any] = []
+
+    def acquire() -> None:
+        try:
+            leases.append(pool.acquire())
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    assert factory_entered.wait(timeout=5)
+    # Hold the condition so acquire parks entering the grant critical section,
+    # after factory returns. shutdown() re-enters it from this thread and so
+    # commits before the grant can.
+    with pool._cond:
+        allow_factory_return.set()
+        pool.shutdown()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert leases == []
+    assert [type(e) for e in errors] == [ConnectionError]
+    assert "shut down" in str(errors[0])
+    assert len(created) == 1
+    assert created[0].close_calls == 1
+    assert pool.slots_used == expected_slots
+    assert pool.quarantined_count == expected_quarantined
+
+
+def test_pool_grant_committed_before_shutdown_defers_cleanup_until_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grant_entered = threading.Event()
+    allow_grant = threading.Event()
+    created: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        created.append(api)
+        return api
+
+    class BlockingLease(Lease):
+        def __init__(self, pool: SessionPool, api: Any) -> None:
+            grant_entered.set()
+            assert allow_grant.wait(timeout=5)
+            super().__init__(pool, api)
+
+    monkeypatch.setattr("session_pool.Lease", BlockingLease)
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    errors: list[BaseException] = []
+    leases: list[Any] = []
+
+    def acquire() -> None:
+        try:
+            leases.append(pool.acquire())
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    assert grant_entered.wait(timeout=5)
+
+    def shutdown() -> None:
+        pool.shutdown()
+
+    shutdown_thread = threading.Thread(target=shutdown)
+    shutdown_thread.start()
+    # Grant construction is the commit point: it must hold the condition, so
+    # shutdown cannot acquire it or close the pool until the grant commits.
+    probe_acquired = pool._cond.acquire(blocking=False)
+    if probe_acquired:
+        pool._cond.release()
+    allow_grant.set()
+    thread.join(timeout=5)
+    shutdown_thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not shutdown_thread.is_alive()
+    assert errors == []
+    assert len(leases) == 1
+    assert leases[0].api is created[0]
+    assert created[0].close_calls == 0
+    leases[0].release()
+    assert created[0].close_calls == 1
+    assert pool.slots_used == 0
+    assert pool.quarantined_count == 0
+    assert not probe_acquired
 
 
 def test_pool_quarantines_when_close_raises() -> None:

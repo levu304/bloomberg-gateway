@@ -46,3 +46,7 @@
 - [x] 8.1 Bound non-progress in `rec_events`. Test field and bulk reads with partial rows followed by unrelated events or empty partial responses. Verify the exact cutoff, reset on a row-yielding partial, unchanged timeout limit, preserved result shapes, and fresh checkout from a one-slot pool after confirmed stop.
 - [x] 8.2 End field search, historical, and BQL receives immediately on session termination or startup failure. Test both messages for each reader, with no extra poll, unchanged connection-error response shape, and no return of the invalidated session to idle.
 - [x] 8.3 Run the existing fake-backed quality gates after 8.1 and 8.2. Retain coverage for confirmed stop, quarantine, and chained index requests. Record results before requesting another review.
+
+## 9. PR #71 review follow-up
+
+- [x] 9.1 Commit the lease grant under the same condition lock as the shutdown check in `SessionPool.acquire()`; keep native start and stop outside the lock. Add a synchronized test at the grant boundary, not only inside the factory. Verify that shutdown winning prevents checkout and preserves stop accounting, while the grant winning defers cleanup until release. Run the session pool tests.

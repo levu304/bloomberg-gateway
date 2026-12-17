@@ -137,10 +137,14 @@ The gateway SHALL reject new checkouts on orderly pool shutdown, stop idle sessi
 - **WHEN** shutdown starts with one idle session and one active lease
 - **THEN** the idle session stops, new checkout fails, and the active session stops when returned
 
-#### Scenario: Shutdown precedes lease handoff during session creation
-- **WHEN** shutdown closes the pool after a slot is reserved but before the newly created session is handed off
+#### Scenario: Shutdown wins before a reserved session is granted
+- **WHEN** shutdown closes the pool after a slot is reserved but before the pool commits the lease grant, including after native creation succeeds
 - **THEN** checkout fails with a connection error without issuing a request or returning a lease
 - **AND** the pool stops the new session, frees the reservation only after confirmed stop, and quarantines the slot otherwise
+
+#### Scenario: Reserved session becomes an active lease before shutdown
+- **WHEN** the pool commits the lease grant before shutdown closes the pool, even if the caller has not yet resumed
+- **THEN** checkout succeeds and shutdown does not stop the leased session until it is returned
 
 #### Scenario: Stop cannot be confirmed
 - **WHEN** stopping a discarded session raises or returns false

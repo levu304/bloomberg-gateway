@@ -351,6 +351,98 @@ class BloombergApi(object):
                 raise
         return rows
 
+    def field_info(self, field_ids: Union[str, list[str]]) -> Union[list[dict[str, Any]], str]:
+        """Field documentation for field ids/mnemonics via ``//blp/apiflds``.
+
+        Request element names verified against ``blpapi==3.26.11.1`` schema
+        docs (see add-mcp-facade notes): repeated ``id`` appends plus
+        ``returnFieldDocumentation=True``. Bounded consumption; a
+        REQUEST_FAILURE returns rows collected so far (mirrors
+        ``field_search``), a stall aborts via ``ConnectionError``.
+        """
+        if not field_ids:
+            raise ValueError("Please provide field ids!")
+        if isinstance(field_ids, str):
+            field_ids = [field_ids]
+
+        if not self._open_service("//blp/apiflds"):
+            return "Failed to open //blp/apiflds"
+
+        svc = self.session.getService("//blp/apiflds")
+        request = svc.createRequest("FieldInfoRequest")
+        for field_id in field_ids:
+            request.append(blpapi.Name("id"), field_id)
+        request.set(blpapi.Name("returnFieldDocumentation"), True)
+
+        rows: list[dict[str, Any]] = []
+
+        def _consume_field_info_event(ev: Any) -> int:
+            parsed = 0
+            for msg in ev:
+                if not msg.hasElement(blpapi.Name("fieldData")):
+                    continue
+                for field in msg.getElement(blpapi.Name("fieldData")):
+                    fid = (
+                        field.getElementAsString(blpapi.Name("id"))
+                        if field.hasElement(blpapi.Name("id"))
+                        else None
+                    )
+                    if field.hasElement(blpapi.Name("fieldInfo")):
+                        info = field.getElement(blpapi.Name("fieldInfo"))
+
+                        def _text(name: str) -> Optional[str]:
+                            return (
+                                info.getElementAsString(blpapi.Name(name))
+                                if info.hasElement(blpapi.Name(name))
+                                else None
+                            )
+
+                        category_name = blpapi.Name("categoryName")
+                        categories = (
+                            [c.getValueAsString() for c in info.getElement(category_name)]
+                            if info.hasElement(category_name)
+                            else []
+                        )
+                        rows.append(
+                            {
+                                "fieldId": fid,
+                                "mnemonic": _text("mnemonic"),
+                                "description": _text("description"),
+                                "datatype": _text("datatype"),
+                                "documentation": _text("documentation"),
+                                "categoryName": categories,
+                                "ftype": _text("ftype"),
+                            }
+                        )
+                    else:
+                        error_msg = (
+                            field.getElement(blpapi.Name("fieldError")).getElementAsString(
+                                blpapi.Name("message")
+                            )
+                            if field.hasElement(blpapi.Name("fieldError"))
+                            else None
+                        )
+                        rows.append({"fieldId": fid, "errorMsg": error_msg})
+                    parsed += 1
+            return parsed
+
+        try:
+            self.session.sendRequest(request)
+            self._consume_bounded_events(_consume_field_info_event, "Field info request")
+        except ConnectionError as e:
+            # _consume_bounded_events already invalidated+stopped the session.
+            if "REQUEST_FAILURE" in str(e):
+                return rows
+            raise
+        except Exception as e:
+            self._mark_invalidated()
+            logger.exception("Error while getting field info")
+            raise ConnectionError("Failed to retrieve field info from Bloomberg") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
+        return rows
+
     def get_field_data(
         self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
     ) -> Union[list[Any], str]:
@@ -838,6 +930,10 @@ class ApiBB(BloombergApi):
         self.start()
         info = super().field_search(search_spec)
         return info
+
+    def field_info(self, field_ids: Union[str, list[str]]) -> Union[list[dict[str, Any]], str]:
+        self.start()
+        return super().field_info(field_ids)
 
     def get_field_data(
         self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any

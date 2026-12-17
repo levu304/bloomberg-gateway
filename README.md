@@ -114,3 +114,52 @@ Tests need no Bloomberg terminal: `tests/conftest.py` installs a fake
 terminal-independent surface (`app.py`, `utils.py`, `overrides.py`,
 `Handle_BB_API/*`) with a 70% floor; see `[tool.coverage]` in the root
 `pyproject.toml`.
+
+## MCP facade
+
+`Bloomberg_API/mcp_server.py` exposes the nine tier-1 tools
+(`bloomberg_get_reference_data`, `bloomberg_get_historical_data`,
+`bloomberg_get_bulk_data`, `bloomberg_get_intraday_bars`,
+`bloomberg_get_intraday_ticks`, `bloomberg_run_bql`,
+`bloomberg_search_fields`, `bloomberg_get_field_info`,
+`bloomberg_get_universe`) over MCP, delegating to the same pooled
+`ApiBB` layer as the Flask routes. It is a separate process with its
+own session pool (same `BLOOMBERG_SYNC_POOL_*` settings), so each MCP
+process adds its own pool slots (default 2) to the host terminal's
+simultaneous sessions.
+
+Run over stdio (default, no network listener):
+
+```
+cd Bloomberg_API && uv run python mcp_server.py
+```
+
+Streamable-HTTP (loopback by default; `--stdio` forces stdio and
+`MCP_TRANSPORT` selects the env default):
+
+```
+cd Bloomberg_API && uv run python mcp_server.py --http
+```
+
+Client configuration (stdio):
+
+```json
+{
+  "mcpServers": {
+    "bloomberg-gateway": {
+      "command": "uv",
+      "args": ["run", "python", "mcp_server.py"],
+      "cwd": "/path/to/bloomberg-gateway/Bloomberg_API"
+    }
+  }
+}
+```
+
+Settings (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_API_KEY`,
+`MCP_MAX_ROWS`, `MCP_MAX_CHARS`) and defaults are documented in
+`Bloomberg_API/.env.example`. Binding HTTP to a non-loopback host
+requires `MCP_API_KEY`; when a key is set, HTTP requests must carry
+`Authorization: Bearer <key>`. Tool results are structured JSON by
+default (`response_format="markdown"` opts into a capped table with a
+visible truncation notice); failures are structured tool errors
+(validation / connection / upstream), never data rows.

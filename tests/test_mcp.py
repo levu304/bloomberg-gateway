@@ -1,0 +1,644 @@
+"""Behavioral tests for the MCP facade (add-mcp-facade changes 2.x-5.x).
+
+Reuses the scripted fake-event harness from ``tests/test_core.py``; no live
+terminal is involved.
+"""
+
+from typing import Any
+
+import blpapi
+import pytest
+from session_pool import SessionPool
+from test_core import ScriptedEvent, ScriptedMessage, ScriptedSession, _make_api, _make_apibb, el
+from utils import create_session_pool
+
+# --- 2.1 shared pool settings/factory ---------------------------------------
+
+
+def test_create_session_pool_uses_shared_settings() -> None:
+    pool = create_session_pool(
+        {"BLOOMBERG_SYNC_POOL_SIZE": "3", "BLOOMBERG_SYNC_POOL_WAIT_SECONDS": "0.5"}
+    )
+    try:
+        assert isinstance(pool, SessionPool)
+        assert pool.size == 3
+        assert pool.wait_seconds == 0.5
+    finally:
+        pool.shutdown()
+
+
+def test_create_session_pool_invalid_settings_fall_back() -> None:
+    pool = create_session_pool(
+        {"BLOOMBERG_SYNC_POOL_SIZE": "bogus", "BLOOMBERG_SYNC_POOL_WAIT_SECONDS": "-1"}
+    )
+    try:
+        assert pool.size == 2
+        assert pool.wait_seconds == 1.0
+    finally:
+        pool.shutdown()
+
+
+# --- 2.2 BloombergApi.field_info ---------------------------------------------
+
+
+def _field_info_message(field_id: str, mnemonic: str) -> ScriptedMessage:
+    return ScriptedMessage(
+        children=[
+            el(
+                "fieldData",
+                children=[
+                    el(
+                        "",
+                        children=[
+                            el("id", field_id),
+                            el(
+                                "fieldInfo",
+                                children=[
+                                    el("mnemonic", mnemonic),
+                                    el("description", f"{mnemonic} description"),
+                                    el("datatype", "String"),
+                                    el("documentation", f"{mnemonic} docs"),
+                                    el(
+                                        "categoryName",
+                                        children=[el("", "Pricing")],
+                                        is_array=True,
+                                    ),
+                                    el("ftype", "Character"),
+                                ],
+                            ),
+                        ],
+                    )
+                ],
+            )
+        ]
+    )
+
+
+def _field_info_row(field_id: str, mnemonic: str) -> dict[str, Any]:
+    return {
+        "fieldId": field_id,
+        "mnemonic": mnemonic,
+        "description": f"{mnemonic} description",
+        "datatype": "String",
+        "documentation": f"{mnemonic} docs",
+        "categoryName": ["Pricing"],
+        "ftype": "Character",
+    }
+
+
+def test_field_info_success_returns_rows_and_sends_expected_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_info_message("DS002", "NAME")]),
+            ScriptedEvent(blpapi.Event.RESPONSE, [_field_info_message("DS003", "PX_LAST")]),
+        ]
+    )
+    api = _make_apibb(monkeypatch, session)
+
+    assert api.field_info(["NAME", "PX_LAST"]) == [
+        _field_info_row("DS002", "NAME"),
+        _field_info_row("DS003", "PX_LAST"),
+    ]
+    req = session.all_requests()[0]
+    assert req.request_type == "FieldInfoRequest"
+    assert ("append", "id", "NAME") in req.calls
+    assert ("append", "id", "PX_LAST") in req.calls
+    assert ("set", "returnFieldDocumentation", True) in req.calls
+    assert session.open_service_calls == ["//blp/apiflds"]
+    assert api.invalidated is False
+
+
+def test_field_info_request_failure_returns_collected_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(
+        [
+            ScriptedEvent(blpapi.Event.PARTIAL_RESPONSE, [_field_info_message("DS002", "NAME")]),
+            ScriptedEvent(
+                blpapi.Event.REQUEST_STATUS,
+                [ScriptedMessage(message_type="RequestFailure")],
+            ),
+        ]
+    )
+    api = _make_api(monkeypatch, session)
+
+    assert api.field_info("NAME") == [_field_info_row("DS002", "NAME")]
+    assert api.invalidated is True
+    assert session.stop_calls == 1
+
+
+def test_field_info_stall_raises_and_invalidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = [ScriptedEvent(blpapi.Event.TIMEOUT) for _ in range(25)]
+    session = ScriptedSession(events)
+    api = _make_api(monkeypatch, session)
+
+    with pytest.raises(ConnectionError, match="timed out"):
+        api.field_info(["NAME"])
+    assert api.invalidated is True
+    assert session.stop_calls == 1
+
+
+def test_field_info_field_error_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    msg = ScriptedMessage(
+        children=[
+            el(
+                "fieldData",
+                children=[
+                    el(
+                        "",
+                        children=[
+                            el("id", "zz0002"),
+                            el("fieldError", children=[el("message", "unknown field")]),
+                        ],
+                    )
+                ],
+            )
+        ]
+    )
+    session = ScriptedSession([ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    api = _make_api(monkeypatch, session)
+
+    assert api.field_info(["zz0002"]) == [{"fieldId": "zz0002", "errorMsg": "unknown field"}]
+
+
+def test_field_info_empty_ids_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    with pytest.raises(ValueError, match="field"):
+        api.field_info([])
+
+
+# --- 3.x/4.x mcp_tools handlers, formatter, error mapping ---------------------
+
+import asyncio  # noqa: E402
+from collections.abc import Iterator  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+
+import mcp_tools  # noqa: E402
+import pandas as pd  # noqa: E402
+from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
+from mcp_tools import (  # noqa: E402
+    BqlInput,
+    BulkDataInput,
+    FieldInfoInput,
+    HistoricalDataInput,
+    IntradayBarsInput,
+    IntradayTicksInput,
+    ReferenceDataInput,
+    SearchFieldsInput,
+    UniverseInput,
+    format_result,
+    get_bulk_data,
+    get_field_info,
+    get_historical_data,
+    get_intraday_bars,
+    get_intraday_ticks,
+    get_reference_data,
+    get_universe,
+    resolve_format_caps,
+    run_bql,
+    search_fields,
+)
+
+
+class FakeApi:
+    """Records dispatched calls; pool-active flag proves lease discipline."""
+
+    def __init__(self, pool: Any = None) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.active_at_call: list[bool] = []
+        self.closed = False
+        self.pool = pool
+        self.error: Any = None
+        self.string_result: Any = None
+
+    def _record(self, name: str, kwargs: dict[str, Any]) -> Any:
+        self.calls.append((name, kwargs))
+        self.active_at_call.append(bool(self.pool and self.pool.active))
+        if self.error is not None:
+            raise self.error
+        if self.string_result is not None:
+            return self.string_result
+        return [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+
+    def get_field_data(self, tickers: Any = None, flds: Any = None, **kw: Any) -> Any:
+        return self._record("get_field_data", {"tickers": tickers, "flds": flds, **kw})
+
+    def get_bulk_data(self, tickers: Any = None, flds: Any = None, **kw: Any) -> Any:
+        return self._record("get_bulk_data", {"tickers": tickers, "flds": flds, **kw})
+
+    def get_historical_data(
+        self,
+        tickers: Any = None,
+        fields: Any = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        **kw: Any,
+    ) -> Any:
+        return self._record(
+            "get_historical_data",
+            {
+                "tickers": tickers,
+                "fields": fields,
+                "start_date": start_date,
+                "end_date": end_date,
+                **kw,
+            },
+        )
+
+    def get_bql_data(self, expression: Any = None) -> Any:
+        return self._record("get_bql_data", {"expression": expression})
+
+    def field_search(self, search_spec: Any = None) -> Any:
+        return self._record("field_search", {"search_spec": search_spec})
+
+    def field_info(self, field_ids: Any = None) -> Any:
+        return self._record("field_info", {"field_ids": field_ids})
+
+    def getIndexMembers(self, indices: Any = None) -> Any:
+        result = self._record("getIndexMembers", {"indices": indices})
+        if isinstance(result, list) and result and isinstance(result[0], dict):
+            return ["AAA Equity", "BBB Equity"]
+        return result
+
+    async def get_bar_data(self, tickers: Any = None, eventTypes: Any = None, **kw: Any) -> Any:
+        return self._record("get_bar_data", {"tickers": tickers, "eventTypes": eventTypes, **kw})
+
+    async def get_tick_data(self, tickers: Any = None, eventTypes: Any = None, **kw: Any) -> Any:
+        return self._record("get_tick_data", {"tickers": tickers, "eventTypes": eventTypes, **kw})
+
+    def close(self) -> bool:
+        self.closed = True
+        return True
+
+
+class FakePool:
+    def __init__(self, api: FakeApi) -> None:
+        self.api = api
+        api.pool = self
+        self.active = 0
+        self.acquire_count = 0
+
+    @contextmanager
+    def acquire(self) -> Iterator[FakeApi]:
+        self.acquire_count += 1
+        self.active += 1
+        try:
+            yield self.api
+        finally:
+            self.active -= 1
+
+
+def _fake() -> tuple[FakeApi, FakePool]:
+    api = FakeApi()
+    return api, FakePool(api)
+
+
+def test_reference_data_dispatches_and_passes_overrides() -> None:
+    api, pool = _fake()
+    out = get_reference_data(
+        pool,
+        ReferenceDataInput(
+            tickers=["AAA Equity"], fields=["PX_LAST"], overrides={"Currency": "USD"}
+        ),
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.calls == [
+        ("get_field_data", {"tickers": ["AAA Equity"], "flds": ["PX_LAST"], "Currency": "USD"})
+    ]
+    assert api.active_at_call == [True]
+    assert pool.active == 0
+
+
+def test_reference_data_oversized_tickers_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*tickers"):
+        get_reference_data(
+            pool, ReferenceDataInput(tickers=[f"T{i}" for i in range(101)], fields=["PX_LAST"])
+        )
+    assert api.calls == []
+
+
+def test_reference_data_unknown_override_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*unknown parameter: bogus"):
+        get_reference_data(
+            pool, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"], overrides={"bogus": "1"})
+        )
+    assert api.calls == []
+
+
+def test_historical_and_bulk_and_bql_and_search_and_field_info_dispatch() -> None:
+    api, pool = _fake()
+    get_historical_data(
+        pool,
+        HistoricalDataInput(
+            tickers=["AAA"],
+            fields=["PX_LAST"],
+            start_date="20240101",
+            end_date="20240131",
+            adjust="dvd",
+        ),
+    )
+    get_bulk_data(pool, BulkDataInput(tickers=["AAA"], fields=["INDX_MEMBERS"]))
+    run_bql(pool, BqlInput(expression="px_last('AAA')"))
+    search_fields(pool, SearchFieldsInput(search="volume"))
+    get_field_info(pool, FieldInfoInput(field_ids=["PX_LAST"]))
+    names = [c[0] for c in api.calls]
+    assert names == [
+        "get_historical_data",
+        "get_bulk_data",
+        "get_bql_data",
+        "field_search",
+        "field_info",
+    ]
+    assert api.calls[0][1]["adjust"] == "dvd"
+    assert api.calls[2][1] == {"expression": "px_last('AAA')"}
+
+
+def test_sync_handler_releases_lease_before_formatting(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = FakeApi()
+    pool = SessionPool(lambda: api, size=1, wait_seconds=0.2)
+    real_format = mcp_tools.format_result
+
+    def formatting_acquires_slot(
+        data: Any, fmt: mcp_tools.ResponseFormat, max_rows: int, max_chars: int
+    ) -> Any:
+        # One-slot pool: succeeds only if the handler lease was already released.
+        with pool.acquire():
+            return real_format(data, fmt, max_rows, max_chars)
+
+    monkeypatch.setattr(mcp_tools, "format_result", formatting_acquires_slot)
+    try:
+        out = get_reference_data(pool, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+        assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    finally:
+        pool.shutdown()
+
+
+def test_universe_members_only_and_with_fields() -> None:
+    api, pool = _fake()
+    out = get_universe(pool, UniverseInput(indices=["VNINDEX"]))
+    assert out == ["AAA Equity", "BBB Equity"]
+    assert [c[0] for c in api.calls] == ["getIndexMembers"]
+    assert api.active_at_call == [True]  # never touched after release
+
+    api2, pool2 = _fake()
+    get_universe(pool2, UniverseInput(indices=["VNINDEX"], fields=["PX_LAST"]))
+    assert [c[0] for c in api2.calls] == ["getIndexMembers", "get_field_data"]
+    assert api2.calls[1][1]["tickers"] == ["AAA Equity", "BBB Equity"]
+    assert api2.active_at_call == [True, True]
+    assert pool2.acquire_count == 2
+
+
+def test_intraday_bars_success_closes_transient() -> None:
+    api, _pool = _fake()
+    out = asyncio.run(
+        get_intraday_bars(
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], interval=5),
+            api_factory=lambda: api,
+        )
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.closed is True
+    assert api.calls[0][1]["interval"] == 5
+
+
+def test_intraday_ticks_close_on_error_and_classify() -> None:
+    api, _pool = _fake()
+    api.error = ConnectionError("session down")
+    with pytest.raises(ToolError, match=r"connection"):
+        asyncio.run(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=lambda: api
+            )
+        )
+    assert api.closed is True
+
+
+def test_intraday_invalid_window_rejected_before_factory() -> None:
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    with pytest.raises(ToolError, match=r"validation.*interval"):
+        asyncio.run(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], interval=0),
+                api_factory=factory,
+            )
+        )
+    assert built == []
+
+
+def test_formatter_json_passthrough_and_dataframe_records() -> None:
+    rows = [{"a": 1, "b": "x|y"}]
+    assert format_result(rows, "json", 100, 20000) == rows
+    frame = pd.DataFrame([{"a": 1}, {"a": 2}])
+    assert format_result(frame, "json", 100, 20000) == [{"a": 1}, {"a": 2}]
+
+
+def test_formatter_markdown_small_result() -> None:
+    out = format_result([{"ticker": "AAA", "PX_LAST": 7}], "markdown", 100, 20000)
+    assert isinstance(out, str)
+    assert "| ticker | PX_LAST |" in out
+    assert "| AAA | 7 |" in out
+    assert "Truncated" not in out
+
+
+def test_formatter_markdown_row_cap_visible_truncation() -> None:
+    rows = [{"n": i} for i in range(5)]
+    out = format_result(rows, "markdown", 2, 20000)
+    assert isinstance(out, str)
+    assert "Truncated" in out and "5" in out
+    assert "| 0 |" in out and "| 4 |" not in out
+
+
+def test_formatter_markdown_char_cap_visible_truncation() -> None:
+    rows = [{"n": "x" * 50} for _ in range(20)]
+    out = format_result(rows, "markdown", 100, 120)
+    assert isinstance(out, str)
+    assert "Truncated" in out and "20" in out
+
+
+def test_resolve_format_caps_fallbacks() -> None:
+    assert resolve_format_caps({}) == (100, 20000)
+    assert resolve_format_caps({"MCP_MAX_ROWS": "bogus", "MCP_MAX_CHARS": "-3"}) == (100, 20000)
+    assert resolve_format_caps({"MCP_MAX_ROWS": "5", "MCP_MAX_CHARS": "500"}) == (5, 500)
+
+
+def test_error_classification_value_connection_upstream() -> None:
+    api, pool = _fake()
+    api.error = ValueError("fields: at least 1 required")
+    with pytest.raises(ToolError, match=r"validation.*fields"):
+        get_reference_data(pool, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+
+    api2, pool2 = _fake()
+    api2.error = ConnectionError("pool exhausted")
+    with pytest.raises(ToolError, match=r"connection"):
+        get_reference_data(pool2, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+
+    api3, pool3 = _fake()
+    api3.string_result = "Failed to open //blp/refdata"
+    with pytest.raises(ToolError, match=r"upstream.*Failed to open //blp/refdata"):
+        get_reference_data(pool3, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+
+
+def test_pool_exhausted_is_connection_error_without_call() -> None:
+    api = FakeApi()
+    pool = SessionPool(lambda: api, size=1, wait_seconds=0.05)
+    try:
+        with pool.acquire():
+            with pytest.raises(ToolError, match=r"connection"):
+                get_reference_data(pool, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+        assert api.calls == []
+    finally:
+        pool.shutdown()
+
+
+# --- 5.x mcp_server entrypoint, transport, auth -------------------------------
+
+import os  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from mcp_server import (  # noqa: E402
+    BearerAuthMiddleware,
+    build_http_app,
+    build_server,
+    ensure_http_bind_allowed,
+    resolve_host,
+    resolve_port,
+    resolve_transport,
+)
+from starlette.testclient import TestClient  # noqa: E402
+
+TIER1_TOOLS = {
+    "bloomberg_get_reference_data",
+    "bloomberg_get_historical_data",
+    "bloomberg_get_bulk_data",
+    "bloomberg_get_intraday_bars",
+    "bloomberg_get_intraday_ticks",
+    "bloomberg_run_bql",
+    "bloomberg_search_fields",
+    "bloomberg_get_field_info",
+    "bloomberg_get_universe",
+}
+
+
+def test_server_registers_exactly_nine_tier1_tools() -> None:
+    _api, pool = _fake()
+    server = build_server(pool)
+    tools = asyncio.run(server.list_tools())
+    assert {t.name for t in tools} == TIER1_TOOLS
+
+
+def test_resolve_port_fallbacks() -> None:
+    assert resolve_port({}) == 8080
+    assert resolve_port({"MCP_PORT": "bogus"}) == 8080
+    assert resolve_port({"MCP_PORT": "99999"}) == 8080
+    assert resolve_port({"MCP_PORT": "0"}) == 8080
+    assert resolve_port({"MCP_PORT": "9000"}) == 9000
+
+
+def test_resolve_host_and_transport() -> None:
+    assert resolve_host({}) == "127.0.0.1"
+    assert resolve_host({"MCP_HOST": "0.0.0.0"}) == "0.0.0.0"
+    assert resolve_transport({}) == "stdio"
+    assert resolve_transport({"MCP_TRANSPORT": "bogus"}) == "stdio"
+    assert resolve_transport({"MCP_TRANSPORT": "streamable-http"}) == "streamable-http"
+    assert resolve_transport({"MCP_TRANSPORT": "stdio"}, "streamable-http") == "streamable-http"
+    assert resolve_transport({"MCP_TRANSPORT": "streamable-http"}, "stdio") == "stdio"
+
+
+def test_nonloopback_without_key_refused_loopback_allowed() -> None:
+    with pytest.raises(RuntimeError, match="MCP_API_KEY is required"):
+        ensure_http_bind_allowed("0.0.0.0", "")
+    ensure_http_bind_allowed("127.0.0.1", "")
+    ensure_http_bind_allowed("localhost", "")
+    ensure_http_bind_allowed("0.0.0.0", "secret")
+
+
+def test_bearer_middleware_blocks_and_passes() -> None:
+    reached: list[str] = []
+
+    async def fake_app(scope: Any, receive: Any, send: Any) -> None:
+        reached.append(scope["path"])
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/plain")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    client = TestClient(BearerAuthMiddleware(fake_app, "secret"))
+    assert client.get("/mcp").status_code == 401
+    assert client.get("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert reached == []
+    ok = client.get("/mcp", headers={"Authorization": "Bearer secret"})
+    assert ok.status_code == 200 and ok.text == "ok"
+    assert reached == ["/mcp"]
+
+
+def _mcp_init_payload() -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "0"},
+        },
+    }
+
+
+def test_http_app_bearer_gate_on_real_mcp_app() -> None:
+    _api, pool = _fake()
+    app = build_http_app(build_server(pool), "secret")
+    headers = {"Accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://127.0.0.1:8080", raise_server_exceptions=False) as client:
+        denied = client.post("/mcp", json=_mcp_init_payload(), headers=headers)
+        assert denied.status_code == 401
+        allowed = client.post(
+            "/mcp", json=_mcp_init_payload(), headers={**headers, "Authorization": "Bearer secret"}
+        )
+        assert allowed.status_code == 200
+        assert "bloomberg-gateway" in allowed.text
+
+
+def test_http_app_loopback_without_key_starts() -> None:
+    _api, pool = _fake()
+    app = build_http_app(build_server(pool), "")
+    headers = {"Accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://127.0.0.1:8080", raise_server_exceptions=False) as client:
+        resp = client.post("/mcp", json=_mcp_init_payload(), headers=headers)
+        assert resp.status_code == 200
+
+
+def test_stdio_launch_handshake_lists_tier1_tools() -> None:
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    root = Path(__file__).resolve().parent.parent
+
+    async def handshake() -> list[str]:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["mcp_server.py"],
+            cwd=str(root / "Bloomberg_API"),
+            env={**os.environ, "ENV": "test"},
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                return [t.name for t in tools.tools]
+
+    assert set(asyncio.run(handshake())) == TIER1_TOOLS

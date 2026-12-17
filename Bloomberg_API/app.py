@@ -1,5 +1,5 @@
 import os
-from typing import Any, Union
+from typing import Any, Union, cast
 
 from blp1 import ApiBB
 from dotenv import dotenv_values
@@ -17,7 +17,7 @@ from overrides import (
 # from stock_info import StockInfoReportGenerator
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
-from utils import resolve_env, resolve_pool_settings
+from utils import create_pooled_api, create_session_pool, resolve_env
 from waitress import serve
 
 config = {**dotenv_values(".env.development"), **os.environ}
@@ -43,25 +43,10 @@ class _LeaseApiProxy:
 
 
 def _create_pooled_api() -> ApiBB:
-    api = ApiBB()
-    try:
-        api.start()
-    except BaseException as exc:
-        try:
-            confirmed = api.close()
-        except Exception:
-            confirmed = False
-        # Pool quarantines reserved slot when stop after native creation unconfirmed.
-        try:
-            setattr(exc, "stop_confirmed", confirmed)
-        except Exception:
-            pass
-        raise
-    return api
+    return cast(ApiBB, create_pooled_api(ApiBB))
 
 
-_pool_size, _pool_wait_seconds = resolve_pool_settings(config)
-session_pool = SessionPool(_create_pooled_api, size=_pool_size, wait_seconds=_pool_wait_seconds)
+session_pool = create_session_pool(config, _create_pooled_api)
 
 
 @app.route("/getFieldSearch", methods=["GET"])

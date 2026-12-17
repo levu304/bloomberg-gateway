@@ -76,7 +76,7 @@ Alternatives: HTTP hop from MCP tools to the Flask routes (rejected: double seri
 
 ### D2. Handlers call `ApiBB` directly; sync under lease, intraday transient
 
-Sync tools: `with pool.acquire() as api:` materialize the result, release, then format — same invariant as routes. Intraday tools mirror routes exactly: transient `ApiBB()`, `await`, `close()` in `finally`; the pool never covers intraday callback sessions. `bloomberg_get_universe`: lease only for `getIndexMembers`, release, then (if fields requested) a fresh lease for `get_field_data` on members — never fan out on a released pooled wrapper.
+Sync tools: `with pool.acquire() as api:` materialize the result, release, then format — same invariant as routes. Intraday tools mirror routes exactly: transient `ApiBB()`, `await`, `close()` in `finally`; the pool never covers intraday callback sessions. `bloomberg_get_universe`: lease only for `getIndexMembers`, release, then (if fields requested) a fresh lease for `get_field_data` on members — never fan out on a released pooled wrapper. Each registered tool function carries a docstring; FastMCP advertises it as the tool description, and tests assert every description is non-empty.
 
 Blocking sync `blpapi` calls run off the MCP event-loop thread (worker thread) so a slow terminal call does not stall the MCP server; intraday handlers await natively.
 
@@ -84,13 +84,13 @@ Alternative: pooled intraday (rejected: callback sessions in `async_handler.py` 
 
 ### D3. Two-layer input validation
 
-Pydantic models per tool (`str_strip_whitespace`, extra fields forbidden, documented fields with bounds expressed in the schema) for MCP-schema quality, then the existing `overrides.py` validators for the gateway's cap/allowlist/window rules (`interval`/`duration` via `parse_int_param` + `validate_intraday_window`). Validators remain the single source of bounds; schemas must not invent weaker limits. Unknown/extra parameters are rejected, never forwarded as overrides.
+Pydantic models per tool (`str_strip_whitespace`, extra fields forbidden, documented fields with bounds expressed in the schema) for MCP-schema quality, then the existing `overrides.py` validators for the gateway's cap/allowlist/window rules (`interval`/`duration` via `parse_int_param` + `validate_intraday_window`). Validators remain the single source of bounds; schemas must not invent weaker limits. Unknown/extra parameters are rejected, never forwarded as overrides. Post-review hardening in the shared validator layer: `_validate_list` rejects blank elements for every list input (tickers, fields, event types, field ids — Flask routes surface the same `ValueError` through existing handling, no route code changes); universe `indices` are capped via a dedicated `validate_indices` reusing the ticker cap; historical dates are pre-parsed with `utils.fmt_dt` inside handler validation so an unparseable date fails before any lease is acquired and the error names `start_date`/`end_date`.
 
 Alternative: validators only, untyped parameters (rejected: poor MCP tool schemas hurt LLM callers, which is the point of the facade).
 
 ### D4. JSON default, capped markdown opt-in
 
-Default `response_format="json"`: rows passed through unchanged (list-of-dicts; `DataFrame` results converted to records). Opt-in `"markdown"`: table built from row keys, capped by `MCP_MAX_ROWS` (default 100) and `MCP_MAX_CHARS` (default 20000), env-overridable with fallback to defaults; over-cap output carries a visible truncation notice with the total row count. Formatting always happens after lease release.
+Default `response_format="json"`: rows passed through unchanged (list-of-dicts; `DataFrame` results converted to records). Opt-in `"markdown"`: table built from row keys, capped by `MCP_MAX_ROWS` (default 100) and `MCP_MAX_CHARS` (default 20000), env-overridable with fallback to defaults; over-cap output carries a visible truncation notice with the total row count. Formatting always happens after lease release. Caps resolve from the merged runtime configuration the server entrypoint already builds (dotenv file plus environment), passed into the handlers — not from the process environment alone — so `MCP_MAX_ROWS`/`MCP_MAX_CHARS` set in `.env.development` take effect like every other MCP setting.
 
 Alternative: upstream markdown default (rejected: lossy for programmatic clients; truncation must be opt-in-visible, JSON lossless).
 
@@ -108,13 +108,13 @@ Alternative: stdio-only (rejected: remote/team LLM clients need HTTP; the loopba
 
 ### D7. HTTP authentication gate
 
-When `MCP_API_KEY` is set, HTTP requests require `Authorization: Bearer <key>` (constant-time compare), enforced by ASGI middleware in front of the MCP app; rejected requests never reach tool execution. Non-loopback `MCP_HOST` with no key set refuses startup. Loopback without a key starts (local trust, same as stdio) and logs a warning.
+When `MCP_API_KEY` is set, HTTP requests require `Authorization: Bearer <key>` (constant-time compare), enforced by ASGI middleware in front of the MCP app; rejected requests never reach tool execution. Non-loopback `MCP_HOST` with no key set refuses startup. Loopback without a key starts (local trust, same as stdio) and logs a warning. The constant-time comparison operates on raw bytes: header values are compared as received bytes, so malformed or non-ASCII tokens are a clean 401 rather than a `compare_digest` type error.
 
 Alternative: rely on network isolation only (rejected: the gateway's Flask side is LAN-trusted by deployment convention, but MCP HTTP is a new, agent-facing surface; upstream's own middleware sets the precedent).
 
 ### D8. Error classification at the tool boundary
 
-`ValueError` from validators/`ApiBB` guards → validation tool error naming the parameter. `ConnectionError` (pool exhausted, session failure) → connection tool error. Known `ApiBB` failure-string returns (`"Failed to open //blp/..."`) → upstream tool error, never data. Tool errors are MCP tool results with `isError`/error content, not exceptions escaping the handler and not Flask-style 200 bodies.
+`ValueError` from validators/`ApiBB` guards → validation tool error naming the parameter. `ConnectionError` (pool exhausted, session failure) → connection tool error. Known `ApiBB` failure-string returns (`"Failed to open //blp/..."`) → upstream tool error, never data. Tool errors are MCP tool results with `isError`/error content, not exceptions escaping the handler and not Flask-style 200 bodies. Where a called `ApiBB` operation maps over another operation's result (index-member lookup maps over bulk-data rows), a failure string from the inner call is converted to `ConnectionError` at that boundary (`getIndexMembers`), so universe upstream failures classify instead of escaping as unclassified type errors.
 
 Alternative: surface raw exceptions (rejected: leaks stack/internal detail to clients, inconsistent shapes).
 
@@ -133,6 +133,10 @@ Alternative: approximate field-info from `field_search` matches (rejected: retur
 - [`FieldInfoRequest` shape unverified against blpapi 3.26] → Spike task gates the tool; fake-event tests pin reader behavior regardless of live-terminal availability (D9).
 - [Markdown truncation could hide data from an agent] → JSON default, visible truncation notice with totals, configurable caps (D4).
 - [Two processes resolving pool settings independently could drift] → One shared settings resolution used by both entrypoints (D1).
+
+- [Post-review deferred: `field_search` silent-empty on service-open failure] → Pre-existing Flask-visible behavior (empty list success); converting it to an upstream tool error changes the Flask contract, so it needs its own follow-up change rather than a review-fix edit here.
+- [Post-review deferred: plaintext Bearer on non-loopback HTTP] → Document TLS-terminating proxy deployment (or refuse non-loopback binds) in a follow-up docs change; the key requirement itself stands.
+- [Post-review deferred: intraday robustness nits] → `close()` in `finally` can mask results, transient intraday concurrency is unbounded, markdown header names are unescaped, and 401 lacks `WWW-Authenticate`; the `INDX_MEMBERS` row-mapping pattern is duplicated across four `ApiBB` methods (only the MCP-served one hardened in review fixes). Follow-up change.
 
 ## Migration Plan
 

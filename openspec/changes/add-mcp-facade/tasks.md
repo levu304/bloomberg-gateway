@@ -37,3 +37,16 @@
 
 - Run OpenSpec Sync before archiving, per `openspec/config.yaml` archive guidance.
 - Archive the change after implementation review requirements are satisfied, then verify the archived main spec for `mcp-server`.
+
+## 7. Post-review fixes (PR #78 code review)
+
+Fixes below are applied in the working tree and pending commit/push to the PR branch; this section records them so the archived change matches the shipped code.
+
+- [x] 7.1 Byte-safe Bearer comparison in `mcp_server.py` (raw-bytes token vs encoded key) so malformed/non-ASCII `Authorization` values get a clean 401 — verification: ASGI-scope test with non-ASCII header bytes asserts 401 and no tool execution
+- [x] 7.2 `ApiBB.getIndexMembers` converts a bulk-data failure string to `ConnectionError` so universe upstream failures classify as connection/upstream tool errors — verification: monkeypatched upstream-string test asserts `ConnectionError` carrying the failure text
+- [x] 7.3 Shared `_validate_list` rejects blank elements for all list inputs — verification: blank-ticker handler test asserts validation tool error with no upstream call and no lease acquired
+- [x] 7.4 Cap universe `indices` via new `validate_indices` in `overrides.py`, called before leasing — verification: oversized-indices test (101) asserts validation error naming `indices` with no upstream call
+- [x] 7.5 Pre-validate historical dates in the handler (`fmt_dt`, errors naming `start_date`/`end_date`) before acquiring a lease — verification: invalid-date test asserts validation error, `acquire_count == 0`, no upstream call
+- [x] 7.6 Thread the merged runtime config (dotenv + environment) from server wrappers into handlers/formatter so `MCP_MAX_ROWS`/`MCP_MAX_CHARS` in `.env.development` take effect — verification: `_finish` test with supplied caps asserts visible truncation at the configured row cap
+- [x] 7.7 Non-empty docstring descriptions on all nine registered tools — verification: `tools/list` test asserts every tier-1 tool description is non-empty
+- [x] 7.8 Re-run full quality gate after review fixes — verification: `ruff check`, `ruff format --check`, `mypy` (strict), `pyscn`, and `pytest --cov` all pass (362 tests, coverage floor met)

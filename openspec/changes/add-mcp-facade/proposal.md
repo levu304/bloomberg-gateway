@@ -26,7 +26,7 @@ None. Flask routes, `ENV` resolution, session-pool sizing, and every existing ca
 
 ## Impact
 
-- Code: new `Bloomberg_API/mcp_server.py` (entrypoint) plus tool/formatting module(s) in the same package; no changes to `app.py` routes or `blp1.py` call sites expected.
+- Code: new `Bloomberg_API/mcp_server.py` (entrypoint) plus tool/formatting module(s) in the same package; no changes to `app.py` routes or `blp1.py` call sites expected. Post-review hardening tightens the shared `overrides.py` list validator (blank elements rejected); Flask routes surface that through their existing `ValueError` handling — no route code changes, but blank query-list values that previously reached the terminal now fail validation first.
 - Dependencies: `mcp` and `pydantic` added to the `Bloomberg_API` workspace member (`uvicorn` only needed for HTTP transport, already the upstream choice); `blpapi` sourcing and Python 3.10–3.11 pins unchanged.
 - Config/docs: `.env.example` gains MCP settings; README gains MCP run/client-config notes.
 - Tests: new fake-`blpapi` behavioral tests for tool dispatch, validation-before-send, lease release, error mapping, and truncation; terminal-independent surface coverage rules apply.

@@ -125,11 +125,18 @@ def _validate_list(values: Sequence[str], name: str, cap: int, *, required: bool
         raise ValueError(f"{name}: at least 1 required")
     if len(values) > cap:
         raise ValueError(f"{name}: at most {cap} allowed, got {len(values)}")
+    if any(not value.strip() for value in values):
+        raise ValueError(f"{name}: values must not be blank")
 
 
 def validate_tickers(tickers: Sequence[str]) -> None:
     """Raise ValueError unless 1..MAX_TICKERS tickers are supplied."""
     _validate_list(tickers, "tickers", MAX_TICKERS, required=True)
+
+
+def validate_indices(indices: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_TICKERS indices are supplied."""
+    _validate_list(indices, "indices", MAX_TICKERS, required=True)
 
 
 def validate_fields(fields: Sequence[str]) -> None:

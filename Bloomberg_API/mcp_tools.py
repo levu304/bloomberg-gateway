@@ -17,12 +17,14 @@ from overrides import (
     parse_int_param,
     validate_event_types,
     validate_fields,
+    validate_indices,
     validate_intraday_keys,
     validate_intraday_window,
     validate_refdata_keys,
     validate_tickers,
 )
 from pydantic import BaseModel, ConfigDict, Field
+from utils import fmt_dt
 
 ResponseFormat = Literal["json", "markdown"]
 ToolOutput = Union[list[Any], dict[str, Any], str]
@@ -190,10 +192,12 @@ def _check_upstream(data: Any) -> None:
         raise ToolError(f"upstream error: {data}")
 
 
-def _finish(data: Any, response_format: ResponseFormat) -> ToolOutput:
-    """Format after the lease is released; caps resolved from the environment."""
+def _finish(
+    data: Any, response_format: ResponseFormat, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
+    """Format after the lease is released; caps from ``config`` or the environment."""
     _check_upstream(data)
-    max_rows, max_chars = resolve_format_caps(os.environ)
+    max_rows, max_chars = resolve_format_caps(os.environ if config is None else config)
     return format_result(data, response_format, max_rows, max_chars)
 
 
@@ -202,6 +206,7 @@ def _execute_sync(
     validate: Callable[[], None],
     call: Callable[[Any], Any],
     response_format: ResponseFormat,
+    config: Optional[Mapping[str, Any]] = None,
 ) -> ToolOutput:
     try:
         validate()
@@ -211,13 +216,15 @@ def _execute_sync(
         raise ToolError(f"validation error: {e}") from e
     except ConnectionError as e:
         raise ToolError(f"connection error: {e}") from e
-    return _finish(data, response_format)
+    return _finish(data, response_format, config)
 
 
 # --- sync handlers ------------------------------------------------------------
 
 
-def get_reference_data(pool: PoolLike, inp: ReferenceDataInput) -> ToolOutput:
+def get_reference_data(
+    pool: PoolLike, inp: ReferenceDataInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     def validate() -> None:
         validate_tickers(inp.tickers)
         validate_fields(inp.fields)
@@ -228,13 +235,21 @@ def get_reference_data(pool: PoolLike, inp: ReferenceDataInput) -> ToolOutput:
         validate,
         lambda api: api.get_field_data(tickers=inp.tickers, flds=inp.fields, **inp.overrides),
         inp.response_format,
+        config,
     )
 
 
-def get_historical_data(pool: PoolLike, inp: HistoricalDataInput) -> ToolOutput:
+def get_historical_data(
+    pool: PoolLike, inp: HistoricalDataInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     def validate() -> None:
         validate_tickers(inp.tickers)
         validate_fields(inp.fields)
+        for name, value in (("start_date", inp.start_date), ("end_date", inp.end_date)):
+            try:
+                fmt_dt(value)
+            except ValueError as e:
+                raise ValueError(f"{name}: invalid date {value!r}") from e
 
     return _execute_sync(
         pool,
@@ -247,10 +262,13 @@ def get_historical_data(pool: PoolLike, inp: HistoricalDataInput) -> ToolOutput:
             adjust=inp.adjust,
         ),
         inp.response_format,
+        config,
     )
 
 
-def get_bulk_data(pool: PoolLike, inp: BulkDataInput) -> ToolOutput:
+def get_bulk_data(
+    pool: PoolLike, inp: BulkDataInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     def validate() -> None:
         validate_tickers(inp.tickers)
         validate_fields(inp.fields)
@@ -261,33 +279,47 @@ def get_bulk_data(pool: PoolLike, inp: BulkDataInput) -> ToolOutput:
         validate,
         lambda api: api.get_bulk_data(tickers=inp.tickers, flds=inp.fields, **inp.overrides),
         inp.response_format,
+        config,
     )
 
 
-def run_bql(pool: PoolLike, inp: BqlInput) -> ToolOutput:
+def run_bql(
+    pool: PoolLike, inp: BqlInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     return _execute_sync(
-        pool, lambda: None, lambda api: api.get_bql_data(inp.expression), inp.response_format
+        pool,
+        lambda: None,
+        lambda api: api.get_bql_data(inp.expression),
+        inp.response_format,
+        config,
     )
 
 
-def search_fields(pool: PoolLike, inp: SearchFieldsInput) -> ToolOutput:
+def search_fields(
+    pool: PoolLike, inp: SearchFieldsInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     return _execute_sync(
-        pool, lambda: None, lambda api: api.field_search(inp.search), inp.response_format
+        pool, lambda: None, lambda api: api.field_search(inp.search), inp.response_format, config
     )
 
 
-def get_field_info(pool: PoolLike, inp: FieldInfoInput) -> ToolOutput:
+def get_field_info(
+    pool: PoolLike, inp: FieldInfoInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     def validate() -> None:
         validate_fields(inp.field_ids)
 
     return _execute_sync(
-        pool, validate, lambda api: api.field_info(inp.field_ids), inp.response_format
+        pool, validate, lambda api: api.field_info(inp.field_ids), inp.response_format, config
     )
 
 
-def get_universe(pool: PoolLike, inp: UniverseInput) -> ToolOutput:
+def get_universe(
+    pool: PoolLike, inp: UniverseInput, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
     """Lease only for members; optional field lookup uses a fresh lease."""
     try:
+        validate_indices(inp.indices)
         if inp.fields:
             validate_fields(inp.fields)
         with pool.acquire() as api:
@@ -300,7 +332,7 @@ def get_universe(pool: PoolLike, inp: UniverseInput) -> ToolOutput:
         raise ToolError(f"validation error: {e}") from e
     except ConnectionError as e:
         raise ToolError(f"connection error: {e}") from e
-    return _finish(data, inp.response_format)
+    return _finish(data, inp.response_format, config)
 
 
 # --- intraday handlers ----------------------------------------------------------
@@ -313,6 +345,7 @@ async def _intraday(
     call: Callable[[Any], Any],
     api_factory: Optional[Callable[[], Any]],
     response_format: ResponseFormat,
+    config: Optional[Mapping[str, Any]] = None,
 ) -> ToolOutput:
     try:
         validate_tickers(tickers)
@@ -338,7 +371,7 @@ async def _intraday(
         raise ToolError(f"connection error: {e}") from e
     finally:
         api.close()
-    return _finish(data, response_format)
+    return _finish(data, response_format, config)
 
 
 def _present(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -346,7 +379,9 @@ def _present(params: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def get_intraday_bars(
-    inp: IntradayBarsInput, api_factory: Optional[Callable[[], Any]] = None
+    inp: IntradayBarsInput,
+    api_factory: Optional[Callable[[], Any]] = None,
+    config: Optional[Mapping[str, Any]] = None,
 ) -> ToolOutput:
     params = _present(
         {
@@ -365,11 +400,14 @@ async def get_intraday_bars(
         lambda api: api.get_bar_data(tickers=inp.tickers, eventTypes=inp.eventTypes, **params),
         api_factory,
         inp.response_format,
+        config,
     )
 
 
 async def get_intraday_ticks(
-    inp: IntradayTicksInput, api_factory: Optional[Callable[[], Any]] = None
+    inp: IntradayTicksInput,
+    api_factory: Optional[Callable[[], Any]] = None,
+    config: Optional[Mapping[str, Any]] = None,
 ) -> ToolOutput:
     params = _present(
         {
@@ -387,4 +425,5 @@ async def get_intraday_ticks(
         lambda api: api.get_tick_data(tickers=inp.tickers, eventTypes=inp.eventTypes, **params),
         api_factory,
         inp.response_format,
+        config,
     )

@@ -919,6 +919,8 @@ class ApiBB(BloombergApi):
             indices = [indices]
         self.start()
         tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
+        if isinstance(tickers, str):
+            raise ConnectionError(tickers)
         return list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
 
     def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:

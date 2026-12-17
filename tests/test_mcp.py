@@ -188,6 +188,7 @@ from mcp_tools import (  # noqa: E402
     ReferenceDataInput,
     SearchFieldsInput,
     UniverseInput,
+    _finish,
     format_result,
     get_bulk_data,
     get_field_info,
@@ -417,6 +418,58 @@ def test_intraday_ticks_close_on_error_and_classify() -> None:
     assert api.closed is True
 
 
+def test_blank_ticker_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*tickers"):
+        get_reference_data(pool, ReferenceDataInput(tickers=["  "], fields=["PX_LAST"]))
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
+def test_oversized_indices_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*indices"):
+        get_universe(pool, UniverseInput(indices=[f"IDX{i}" for i in range(101)]))
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
+def test_historical_invalid_date_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*start_date"):
+        get_historical_data(
+            pool,
+            HistoricalDataInput(
+                tickers=["AAA"], fields=["PX_LAST"], start_date="bogus", end_date="20240131"
+            ),
+        )
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
+def test_finish_uses_supplied_config_caps() -> None:
+    out = _finish([{"a": 1}, {"a": 2}, {"a": 3}], "markdown", {"MCP_MAX_ROWS": "1"})
+    assert isinstance(out, str)
+    assert "showing 1 of 3 rows" in out
+
+
+def test_get_index_members_upstream_string_raises_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import blp1
+
+    def fake_start(self: blp1.ApiBB) -> None:
+        return None
+
+    def fake_bulk(self: blp1.BloombergApi, *args: Any, **kwargs: Any) -> str:
+        return "Failed to open //blp/refdata"
+
+    monkeypatch.setattr(blp1.ApiBB, "start", fake_start)
+    monkeypatch.setattr(blp1.BloombergApi, "get_bulk_data", fake_bulk)
+    with pytest.raises(ConnectionError, match=r"Failed to open //blp/refdata"):
+        blp1.ApiBB().getIndexMembers(["VNINDEX"])
+
+
 def test_intraday_invalid_window_rejected_before_factory() -> None:
     built: list[FakeApi] = []
 
@@ -535,6 +588,7 @@ def test_server_registers_exactly_nine_tier1_tools() -> None:
     server = build_server(pool)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == TIER1_TOOLS
+    assert all(tool.description for tool in tools)
 
 
 def test_resolve_port_fallbacks() -> None:
@@ -580,6 +634,26 @@ def test_bearer_middleware_blocks_and_passes() -> None:
     client = TestClient(BearerAuthMiddleware(fake_app, "secret"))
     assert client.get("/mcp").status_code == 401
     assert client.get("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    # Non-ASCII token bytes must be a clean 401, not a compare_digest TypeError.
+    async def call_non_ascii() -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b""}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "path": "/mcp",
+            "headers": [(b"authorization", b"Bearer caf\xff")],
+        }
+        await BearerAuthMiddleware(fake_app, "secret")(scope, receive, send)
+        return sent
+
+    assert asyncio.run(call_non_ascii())[0]["status"] == 401
     assert reached == []
     ok = client.get("/mcp", headers={"Authorization": "Bearer secret"})
     assert ok.status_code == 200 and ok.text == "ok"

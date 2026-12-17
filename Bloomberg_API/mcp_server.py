@@ -102,9 +102,9 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
         headers = {bytes(k): bytes(v) for k, v in scope.get("headers", [])}
-        auth = headers.get(b"authorization", b"").decode("latin-1")
-        token = auth[7:] if auth.lower().startswith("bearer ") else ""
-        if not secrets.compare_digest(token, self.api_key):
+        auth = headers.get(b"authorization", b"")
+        token = auth[7:] if auth.lower().startswith(b"bearer ") else b""
+        if not secrets.compare_digest(token, self.api_key.encode()):
             body = b'{"error":"unauthorized"}'
             await send(
                 {
@@ -144,6 +144,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
         overrides: Optional[dict[str, Any]] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Reference (snapshot) `fields` values for `tickers`, e.g. PX_LAST."""
         inp = _build_model(
             lambda: ReferenceDataInput(
                 tickers=tickers,
@@ -152,7 +153,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
                 response_format=response_format,
             )
         )
-        return await asyncio.to_thread(mcp_tools.get_reference_data, pool, inp)
+        return await asyncio.to_thread(mcp_tools.get_reference_data, pool, inp, config)
 
     @server.tool(name="bloomberg_get_historical_data")
     async def bloomberg_get_historical_data(
@@ -163,6 +164,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
         adjust: Optional[str] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Historical daily values for `tickers`/`fields` between start and end dates."""
         inp = _build_model(
             lambda: HistoricalDataInput(
                 tickers=tickers,
@@ -173,7 +175,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
                 response_format=response_format,
             )
         )
-        return await asyncio.to_thread(mcp_tools.get_historical_data, pool, inp)
+        return await asyncio.to_thread(mcp_tools.get_historical_data, pool, inp, config)
 
     @server.tool(name="bloomberg_get_bulk_data")
     async def bloomberg_get_bulk_data(
@@ -182,6 +184,7 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
         overrides: Optional[dict[str, Any]] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Bulk/block field values (e.g. INDX_MEMBERS) for `tickers`."""
         inp = _build_model(
             lambda: BulkDataInput(
                 tickers=tickers,
@@ -190,32 +193,35 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
                 response_format=response_format,
             )
         )
-        return await asyncio.to_thread(mcp_tools.get_bulk_data, pool, inp)
+        return await asyncio.to_thread(mcp_tools.get_bulk_data, pool, inp, config)
 
     @server.tool(name="bloomberg_run_bql")
     async def bloomberg_run_bql(
         expression: str, response_format: ResponseFormat = "json"
     ) -> ToolOutput:
+        """Run a Bloomberg BQL `expression` and return its result set."""
         inp = _build_model(lambda: BqlInput(expression=expression, response_format=response_format))
-        return await asyncio.to_thread(mcp_tools.run_bql, pool, inp)
+        return await asyncio.to_thread(mcp_tools.run_bql, pool, inp, config)
 
     @server.tool(name="bloomberg_search_fields")
     async def bloomberg_search_fields(
         search: str, response_format: ResponseFormat = "json"
     ) -> ToolOutput:
+        """Search Bloomberg field mnemonics by keyword; see bloomberg_get_field_info."""
         inp = _build_model(
             lambda: SearchFieldsInput(search=search, response_format=response_format)
         )
-        return await asyncio.to_thread(mcp_tools.search_fields, pool, inp)
+        return await asyncio.to_thread(mcp_tools.search_fields, pool, inp, config)
 
     @server.tool(name="bloomberg_get_field_info")
     async def bloomberg_get_field_info(
         field_ids: list[str], response_format: ResponseFormat = "json"
     ) -> ToolOutput:
+        """Documentation (mnemonic, datatype, description) for `field_ids`."""
         inp = _build_model(
             lambda: FieldInfoInput(field_ids=field_ids, response_format=response_format)
         )
-        return await asyncio.to_thread(mcp_tools.get_field_info, pool, inp)
+        return await asyncio.to_thread(mcp_tools.get_field_info, pool, inp, config)
 
     @server.tool(name="bloomberg_get_universe")
     async def bloomberg_get_universe(
@@ -223,10 +229,11 @@ def _register_sync_tools(server: FastMCP, pool: PoolLike) -> None:
         fields: Optional[list[str]] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Members of `indices` (no INDEX suffix, e.g. VNINDEX); `fields` adds values."""
         inp = _build_model(
             lambda: UniverseInput(indices=indices, fields=fields, response_format=response_format)
         )
-        return await asyncio.to_thread(mcp_tools.get_universe, pool, inp)
+        return await asyncio.to_thread(mcp_tools.get_universe, pool, inp, config)
 
 
 def _register_intraday_tools(server: FastMCP) -> None:
@@ -242,6 +249,7 @@ def _register_intraday_tools(server: FastMCP) -> None:
         adjust: Optional[str] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Intraday bars for `tickers`/`eventTypes`; `interval` is minutes per bar."""
         inp = _build_model(
             lambda: IntradayBarsInput(
                 tickers=tickers,
@@ -255,7 +263,7 @@ def _register_intraday_tools(server: FastMCP) -> None:
                 response_format=response_format,
             )
         )
-        return await mcp_tools.get_intraday_bars(inp)
+        return await mcp_tools.get_intraday_bars(inp, config=config)
 
     @server.tool(name="bloomberg_get_intraday_ticks")
     async def bloomberg_get_intraday_ticks(
@@ -268,6 +276,7 @@ def _register_intraday_tools(server: FastMCP) -> None:
         adjust: Optional[str] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
+        """Intraday ticks for `tickers` and `eventTypes` (TRADE, BID, ASK, ...)."""
         inp = _build_model(
             lambda: IntradayTicksInput(
                 tickers=tickers,
@@ -280,7 +289,7 @@ def _register_intraday_tools(server: FastMCP) -> None:
                 response_format=response_format,
             )
         )
-        return await mcp_tools.get_intraday_ticks(inp)
+        return await mcp_tools.get_intraday_ticks(inp, config=config)
 
 
 def build_server(pool: PoolLike, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> FastMCP:

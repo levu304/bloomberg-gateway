@@ -355,12 +355,47 @@ class BloombergApi(object):
             self.session.sendRequest(request)
 
             items = []
+            timeout_counts = 0
+            non_progress_counts = 0
+
+            def _abort_request() -> NoReturn:
+                # Stop discards the abandoned request's queued events so a
+                # later call cannot consume them as its own response.
+                # Guarded: a stop failure must not mask the timeout error.
+                try:
+                    self.session.stop()
+                except Exception:
+                    logger.exception("Failed to stop Bloomberg session on historical data timeout")
+                self._started = False
+                raise ConnectionError(
+                    "Historical data request timed out waiting for Bloomberg response"
+                )
 
             # Process received events
             while True:
-                ev = self.session.nextEvent()
+                ev = self.session.nextEvent(timeout=500)
+                event_type = ev.eventType()
 
-                if ev.eventType() in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
+                if event_type == blpapi.Event.TIMEOUT:
+                    timeout_counts += 1
+                    if timeout_counts > 20:
+                        _abort_request()
+                    continue
+
+                if event_type == blpapi.Event.REQUEST_STATUS:
+                    request_failed = False
+                    for msg in ev:
+                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                            request_failed = True
+                            break
+                    if request_failed:
+                        _abort_request()
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _abort_request()
+                elif event_type in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
+                    if event_type == blpapi.Event.PARTIAL_RESPONSE:
+                        non_progress_counts = 0
                     for msg in ev:
                         if not msg.hasElement(blpapi.Name("securityData")):
                             continue
@@ -393,8 +428,12 @@ class BloombergApi(object):
                                             f.getElement(blpapi.Name(field)).getValue()
                                         )
                             items.append(row)
+                else:
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _abort_request()
 
-                if ev.eventType() == blpapi.Event.RESPONSE:
+                if event_type == blpapi.Event.RESPONSE:
                     break
         except Exception as e:
             logger.exception("Error while getting historical data")
@@ -582,11 +621,44 @@ class BloombergApi(object):
 
             response: dict[str, Any] = {}
             last_result: Any = None
+            timeout_counts = 0
+            non_progress_counts = 0
+
+            def _abort_request() -> NoReturn:
+                # Stop discards the abandoned request's queued events so a
+                # later call cannot consume them as its own response.
+                # Guarded: a stop failure must not mask the timeout error.
+                try:
+                    self.session.stop()
+                except Exception:
+                    logger.exception("Failed to stop Bloomberg session on BQL timeout")
+                self._started = False
+                raise ConnectionError("BQL request timed out waiting for Bloomberg response")
+
             while True:
-                event = self.session.nextEvent()
+                event = self.session.nextEvent(timeout=500)
                 eventType = event.eventType()
 
-                if eventType in [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]:
+                if eventType == blpapi.Event.TIMEOUT:
+                    timeout_counts += 1
+                    if timeout_counts > 20:
+                        _abort_request()
+                    continue
+
+                if eventType == blpapi.Event.REQUEST_STATUS:
+                    request_failed = False
+                    for msg in event:
+                        if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                            request_failed = True
+                            break
+                    if request_failed:
+                        _abort_request()
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _abort_request()
+                elif eventType in [blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE]:
+                    if eventType == blpapi.Event.PARTIAL_RESPONSE:
+                        non_progress_counts = 0
                     for msg in event:
                         resDict = json.loads(msg.toPy())
                         results = resDict.get("results", {})
@@ -595,6 +667,10 @@ class BloombergApi(object):
                             values = result.get("valuesColumn", {}).get("values", [])
                             response[column_name] = values
                             last_result = result
+                else:
+                    non_progress_counts += 1
+                    if non_progress_counts > 20:
+                        _abort_request()
                 if eventType == blpapi.Event.RESPONSE:
                     break
 

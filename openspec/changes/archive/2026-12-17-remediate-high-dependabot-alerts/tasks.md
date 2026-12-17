@@ -11,7 +11,7 @@
 
 - [x] 2.1 Run the quality gate locally: `uv run ruff check Bloomberg_API Handle_BB_API tests`, `uv run ruff format --check Bloomberg_API Handle_BB_API tests`, `uv run mypy Bloomberg_API Handle_BB_API tests`, `uv run pytest --cov` — all pass (CI additionally runs the matrix on Python 3.10 and 3.11, which also proves the 3.10 wheel resolution)
 - [x] 2.2 Docker smoke test: build `Bloomberg_API/Dockerfile` and start the container with `ENV=production`; confirm the Waitress `serve()` process starts the Flask app and stays up on port 5000
-- [ ] 2.3 Re-query open Dependabot alerts (`severity=high`): zero open high alerts remain for aiohttp, Flask, and Werkzeug (either capitalization), exactly one high alert remains in total (the dev-only filelock py<3.11 entry, out of scope), locked versions are at or above each in-scope advisory's first patched version, and no other package's high count changed — if alert closure lags the merge scan, wait and re-query rather than treating stale counts as failure
+- [x] 2.3 Re-query open Dependabot alerts (`severity=high`): zero open high alerts remain for aiohttp, Flask, and Werkzeug (either capitalization), exactly one high alert remains in total (the dev-only filelock py<3.11 entry, out of scope), locked versions are at or above each in-scope advisory's first patched version, and no other package's high count changed — if alert closure lags the merge scan, wait and re-query rather than treating stale counts as failure
 
 ## 3. Scope guard
 

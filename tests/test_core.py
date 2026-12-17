@@ -321,6 +321,7 @@ class ScriptedSession:
         start_async_result: Union[bool, BaseException] = True,
         open_service_result: Union[bool, Mapping[str, bool], BaseException] = True,
         send_error: Optional[BaseException] = None,
+        send_error_submitted: bool = False,
         try_error: Optional[BaseException] = None,
         stop_error: Optional[BaseException] = None,
         stop_result: Union[bool, None] = True,
@@ -334,6 +335,7 @@ class ScriptedSession:
         self._start_async_result = start_async_result
         self._open_service_result = open_service_result
         self._send_error = send_error
+        self._send_error_submitted = send_error_submitted
         self._try_error = try_error
         self._stop_error = stop_error
         self._stop_result = stop_result
@@ -409,6 +411,8 @@ class ScriptedSession:
 
     def sendRequest(self, request: Any) -> None:
         if self._send_error is not None:
+            if self._send_error_submitted:
+                self.sent_requests.append(request)
             raise self._send_error
         self.sent_requests.append(request)
 
@@ -2859,13 +2863,15 @@ def test_pooled_historical_abort_stop_failure_stays_quarantined_after_cleanup_co
 def test_pooled_reference_interrupt_at_send_discards_session(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
+    interrupt = KeyboardInterrupt()
     first = ScriptedSession(
         [
             ScriptedEvent(
                 blpapi.Event.RESPONSE, [_ref_message("ZZZ VN Equity", [el("PX_LAST", 99)])]
             )
         ],
-        send_error=KeyboardInterrupt(),
+        send_error=interrupt,
+        send_error_submitted=True,
     )
     second = ScriptedSession(
         [
@@ -2876,8 +2882,10 @@ def test_pooled_reference_interrupt_at_send_discards_session(
     )
     pool, created = _one_slot_pool(monkeypatch, [first, second])
     with pool.acquire() as api:
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt) as excinfo:
             getattr(api, method)(["ACB VN Equity"], ["PX_LAST"])
+        assert excinfo.value is interrupt
+        assert len(first.sent_requests) == 1
         assert api.invalidated is True
         assert created == [first]
     assert first.stop_calls == 1

@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any, ClassVar
 
 import app as app_module
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 from flask import jsonify
 from flask.testing import FlaskClient
+from quota_guard import QuotaExceededError, QuotaGuard
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
 from utils import resolve_pool_settings
@@ -930,3 +932,251 @@ def test_production_main_shuts_down_pool_on_normal_termination(
     monkeypatch.setattr(app_module, "env", "production")
     app_module.main()
     assert calls == ["serve", "shutdown"]
+
+
+# --- quota guard route integration (bloomberg-quota-guard) ---------------------
+
+_QUOTA_NOW = datetime(2026, 12, 17, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _quota_client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    budget: int | None = None,
+    enabled: bool = True,
+    api_class: type[FakeApiBB] = FakeApiBB,
+) -> tuple[FlaskClient, QuotaGuard, SessionPool]:
+    monkeypatch.setattr(app_module, "ApiBB", api_class)
+    monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    pool = _install_test_pool(monkeypatch)
+    guard = QuotaGuard(budget=budget, enabled=enabled, clock=lambda: _QUOTA_NOW)
+    monkeypatch.setattr(app_module, "quota_guard", guard)
+    return app_module.app.test_client(), guard, pool
+
+
+def _assert_429_shape(response: Any) -> None:
+    assert response.status_code == 429
+    assert response.get_json() == {
+        "error": "bloomberg_daily_quota_exceeded",
+        "reset_at": "2026-12-18T00:00:00+00:00",
+    }
+    assert response.headers["Retry-After"] == str(14 * 3600)
+
+
+def test_tripped_breaker_refuses_weight_zero_route_without_lease_or_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: field search weighs 0 yet must still hard-refuse while tripped,
+    # spending no pool slot and creating no Bloomberg session.
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get("/getFieldSearch?search=volume")
+    _assert_429_shape(response)
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    assert pool.idle_count == 0
+    pool.shutdown()
+
+
+def test_over_budget_refdata_refused_without_consuming_or_leasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=5)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3")
+    _assert_429_shape(response)
+    assert guard.remaining() == 5
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()
+
+
+def test_in_budget_refdata_admitted_and_consumes_weight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3")
+    assert response.status_code == 200
+    assert response.get_json() == {"method": "get_field_data"}
+    assert guard.remaining() == 4
+    pool.shutdown()
+
+
+def test_tripping_request_itself_returns_429_and_trips_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class QuotaApiBB(FakeApiBB):
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            raise QuotaExceededError("Bloomberg daily quota exceeded (LIMIT)")
+
+    client, guard, pool = _quota_client(monkeypatch, api_class=QuotaApiBB)
+    response = client.get("/getField?tickers=A&fields=PX_LAST")
+    _assert_429_shape(response)
+    assert guard.tripped is True
+    # Follow-up weight-0 request refused before any new session is created.
+    instances = len(FakeApiBB.instances)
+    follow = client.get("/getBQL?expression=x")
+    _assert_429_shape(follow)
+    assert len(FakeApiBB.instances) == instances
+    pool.shutdown()
+
+
+def test_validation_400_precedes_quota_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    guard.trip()
+    response = client.get("/getField?fields=PX_LAST")  # no tickers: validation wins
+    assert response.status_code == 400
+    pool.shutdown()
+
+
+def test_guard_disabled_restores_legacy_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    class QuotaApiBB(FakeApiBB):
+        def get_field_data(self, *args: Any, **kwargs: Any) -> Any:
+            raise QuotaExceededError("Bloomberg daily quota exceeded (LIMIT)")
+
+    client, guard, pool = _quota_client(monkeypatch, budget=1, enabled=False, api_class=QuotaApiBB)
+    # Legacy: ConnectionError (quota subclass) surfaces as the 200 string.
+    response = client.get("/getField?tickers=A&fields=PX_LAST")
+    assert response.status_code == 200
+    assert response.get_json() == "Bloomberg daily quota exceeded (LIMIT)"
+    assert guard.tripped is False
+    pool.shutdown()
+
+
+def test_guard_disabled_admits_over_budget_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=1, enabled=False)
+    response = client.get("/getField?tickers=A&tickers=B&fields=F1&fields=F2")
+    assert response.status_code == 200
+    assert guard.consumed == 0  # disabled guard counts nothing
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/getBar?tickers=ACB&eventTypes=TRADE",
+        "/getTick?tickers=ACB&eventTypes=TRADE",
+        "/getBQL?expression=x",
+        "/getFieldSearch?search=volume",
+        "/getIndexMember/VNINDEX",
+        "/ACB/vwap?start_time=09:00:00",
+        "/getInfo",
+    ],
+)
+def test_tripped_breaker_refuses_weight_zero_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get(path)
+    _assert_429_shape(response)
+    assert pool.slots_used == 0
+    pool.shutdown()
+
+
+# --- quota remediation: full route matrix + historical validation -------------
+
+
+@pytest.mark.parametrize(("path", "_method"), ROUTE_CASES)
+def test_tripped_breaker_refuses_all_sixteen_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, _method: str
+) -> None:
+    # WHY: breaker coverage is seat-wide; any route slipping the gate would
+    # keep spending pool slots and sends into an exhausted seat.
+    client, guard, pool = _quota_client(monkeypatch)
+    guard.trip()
+    response = client.get(path)
+    _assert_429_shape(response)
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("path", "budget", "expected_remaining"),
+    [
+        # refdata: 2 tickers x 3 fields = 6
+        ("/getField?tickers=A&tickers=B&fields=F1&fields=F2&fields=F3", 10, 4),
+        # historical: 2 x 1 x 7 daily periods = 14
+        (
+            "/getHistorical?tickers=A&tickers=B&fields=F1&start_date=20240101&end_date=20240107",
+            20,
+            6,
+        ),
+        # index historical: 1 x 1 x 2 daily periods = 2
+        (
+            "/getIndexHistorical?indices=VNINDEX&fields=F1&start_date=20240101&end_date=20240102",
+            10,
+            8,
+        ),
+        # bulk: 1 x 3 = 3 nominal
+        ("/getBulk?tickers=A&fields=F1&fields=F2&fields=F3", 10, 7),
+        # index bulk: 1 x 2 = 2 nominal
+        ("/getIndexBulk?indices=VNINDEX&fields=F1&fields=F2", 10, 8),
+        # Sedol: 2 tickers x 4 fixed fields = 8
+        ("/getSedol?tickers=A&tickers=B", 10, 2),
+        # index field: 1 x 3 = 3
+        ("/getIndexField?indices=VNINDEX&fields=F1&fields=F2&fields=F3", 10, 7),
+        # historical weekly periodicity over 8 inclusive days: 1 x 1 x 2 = 2
+        (
+            "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=20240108"
+            "&periodicitySelection=WEEKLY",
+            10,
+            8,
+        ),
+    ],
+)
+def test_weighted_routes_consume_expected_budget(
+    monkeypatch: pytest.MonkeyPatch, path: str, budget: int, expected_remaining: int
+) -> None:
+    client, guard, pool = _quota_client(monkeypatch, budget=budget)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert guard.remaining() == expected_remaining
+    pool.shutdown()
+
+
+def test_historical_periodicity_selection_forwarded_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _CapturingApi(FakeApiBB):
+        def get_historical_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"method": "get_historical_data"}
+
+    client, guard, pool = _quota_client(monkeypatch, budget=10, api_class=_CapturingApi)
+    response = client.get(
+        "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=20240108"
+        "&periodicitySelection=WEEKLY"
+    )
+    assert response.status_code == 200
+    assert captured.get("periodicitySelection") == "WEEKLY"
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/getHistorical?fields=PX_LAST&start_date=20240101&end_date=20240102",
+        "/getHistorical?tickers=A&start_date=20240101&end_date=20240102",
+        "/getHistorical?tickers=A&fields=F1&start_date=banana&end_date=20240102",
+        "/getHistorical?tickers=A&fields=F1&start_date=20240101&end_date=banana",
+        "/getIndexHistorical?indices=VNINDEX&fields=F1&start_date=banana&end_date=20240102",
+        "/getIndexHistorical?indices=VNINDEX&start_date=20240101&end_date=20240102",
+    ],
+)
+def test_malformed_historical_input_400_before_admission_even_while_tripped(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # WHY: validation precedes admission on historical routes too, so bad
+    # input is never masked by a 429 and never consumes budget.
+    client, guard, pool = _quota_client(monkeypatch, budget=10)
+    guard.trip()
+    before = guard.remaining()
+    response = client.get(path)
+    assert response.status_code == 400
+    assert guard.remaining() == before
+    assert FakeApiBB.instances == []
+    assert pool.slots_used == 0
+    pool.shutdown()

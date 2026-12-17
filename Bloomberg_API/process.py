@@ -5,6 +5,7 @@ from typing import Any, Optional, Union
 import blpapi
 import numpy as np
 from blpapi import Names
+from quota_guard import raise_if_quota_limit
 
 
 def rec_events(
@@ -64,6 +65,11 @@ def rec_events(
             else:
                 for msg in ev:
                     message_type = msg.messageType()
+                    if message_type == blpapi.Names.REQUEST_FAILURE:
+                        # Daily-exhaustion LIMIT in REQUEST_FAILURE: raise
+                        # (when guard enabled) instead of the generic
+                        # abnormal return; the except below marks abnormal.
+                        raise_if_quota_limit(msg)
                     if message_type in (
                         blpapi.Names.SESSION_TERMINATED,
                         blpapi.Names.SESSION_STARTUP_FAILURE,
@@ -91,6 +97,8 @@ def process_ref(msg: blpapi.message.Message, **kwargs: Any) -> Iterator[OrderedD
     Returns:
         dict
     """
+    # LIMIT responses carry no securityData; raise instead of yielding [].
+    raise_if_quota_limit(msg)
     data = None
     if msg.hasElement(blpapi.Name("securityData")):
         data = msg.getElement(blpapi.Name("securityData"))

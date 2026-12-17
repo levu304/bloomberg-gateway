@@ -56,6 +56,66 @@ override. Caveat: every reference-data request returned
 latency — re-measure successful-data latency after workflow approval before
 enabling production data routes.
 
+Daily quota guard: Bloomberg enforces a daily hit quota per terminal seat,
+shared with human terminal users. When any path (refdata, bulk, historical,
+BQL, field search, intraday bar/tick, index variants) receives a
+`responseError` with category `LIMIT` identifying daily hit-quota
+exhaustion — in a RESPONSE/PARTIAL_RESPONSE payload or delivered inside a
+`REQUEST_FAILURE`/`REQUEST_STATUS` message — the gateway trips a
+per-process breaker and answers that request — and every subsequent
+request until the next process-local midnight (`TZ`) — with HTTP 429
+`{"error": "bloomberg_daily_quota_exceeded", "reset_at": <next local
+midnight ISO>}` plus a `Retry-After` header in seconds. Refusals happen
+after input validation and before any session-pool lease, so a refused
+request sends nothing to Bloomberg. Category `LIMIT` alone is not proof
+of exhaustion: non-exhaustion limits such as `WORKFLOW_REVIEW_NEEDED`
+(code `-4002`) are provisionally excluded from the classifier — an
+exclusion set to be replaced by the enumerated daily-exhaustion codes
+from the terminal-host capture (below). Other `responseError` handling
+is unchanged, and a malformed error payload whose elements cannot be
+read is logged and treated as non-quota. Historical routes validate
+tickers, fields, and date parseability before admission (HTTP 400,
+no budget consumed, never masked by a 429).
+
+- `BLOOMBERG_DAILY_HIT_BUDGET` — positive integer daily hit budget.
+  Admitted requests consume estimated weight: refdata/index-field and
+  bulk `tickers × fields` (bulk nominal), historical `tickers × fields ×
+  estimated periods` (range and the `periodicitySelection` route
+  parameter, forwarded downstream, defaulting to daily; rounded up);
+  intraday, BQL, field search, index members, vwap, and stock info weigh
+  `0`. A request over the remaining budget gets the same 429 without
+  consuming budget. Unset, empty, invalid, or non-positive values disable
+  counting (breaker-only mode) and never fail startup. No numeric
+  default ships: the seat cap is unknown until measured (below).
+- `BLOOMBERG_QUOTA_GUARD_ENABLED=off` — kill switch restoring full
+  legacy LIMIT handling: no quota raise at the consumers, no admission
+  or tripping, no 429 mapping, no pooled-session invalidation for a
+  `LIMIT` response alone, and intraday keeps its per-ticker skip
+  (successful tickers' data still returned). Use it for a classifier
+  false positive; otherwise roll back by redeploying the prior image.
+  Restarting the process also clears breaker and counters (the breaker
+  re-trips on the next upstream daily-exhaustion `LIMIT`).
+
+State is in-memory per serving process and resets on restart, so the
+deployment must stay a single container/process on the terminal host;
+multiple processes would each spend against their own unseen share of
+the seat budget. The breaker (not the counter) is the backstop for
+invisible human usage: it bounds overshoot to the first refused request
+after the seat exhausts, whoever burned the quota. The gateway sits on
+the trusted terminal-host network with no per-client authentication
+(pre-existing): quota and budget state are seat-wide, so any admitted
+client can exhaust them for all clients until the daily reset — the
+same shared-fate exposure as the seat quota itself.
+
+Sizing the budget from `WAPI<GO>` on the terminal (ops follow-up): record
+the daily cap, used hits, and the reset timezone; confirm the reset
+boundary against the container `TZ` midnight assumption; snapshot used
+hits daily for 5–10 days; derive the human reserve (typical human daily
+usage plus headroom); then set `BLOOMBERG_DAILY_HIT_BUDGET = cap −
+reserve`. Sanity-check historical weight estimates against observed
+daily hit deltas for known requests and adjust if they diverge. Until
+this is done, ship breaker-only (budget unset).
+
 Add a dependency to a workspace member (this updates that member's
 `pyproject.toml` and `uv.lock`):
 

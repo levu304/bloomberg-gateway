@@ -11,6 +11,7 @@ from async_handler import process_intra
 from dotenv import dotenv_values
 from overrides import proc_elms, proc_ovrds
 from process import checkFailures, elemValue, process_ref, processMiscEvents, rec_events
+from quota_guard import QuotaExceededError, raise_if_quota_limit
 
 config = {**dotenv_values(".env.development"), **os.environ}
 
@@ -204,6 +205,9 @@ class BloombergApi(object):
                         failure = msg
                         break
                 if failure is not None:
+                    # Daily-exhaustion LIMIT in REQUEST_FAILURE trips the
+                    # quota path instead of the generic abort below.
+                    raise_if_quota_limit(failure)
                     try:
                         detail = failure.toPy()
                     except Exception:
@@ -282,6 +286,7 @@ class BloombergApi(object):
                         request_failed = False
                         for msg in event:
                             if msg.messageType() == blpapi.Names.REQUEST_FAILURE:
+                                raise_if_quota_limit(msg)
                                 # Request has failed, exit
                                 print(msg)
 
@@ -300,6 +305,7 @@ class BloombergApi(object):
                     ):
                         rows_before = len(rows)
                         for msg in event:
+                            raise_if_quota_limit(msg)
                             fields = msg["fieldData"]
                             for field in fields:
                                 fieldId = field["id"]
@@ -420,6 +426,10 @@ class BloombergApi(object):
             result = result.pivot(index="ticker", columns="field", values="value").reset_index()
             result.columns.name = None
             return result.to_dict("records")
+        except QuotaExceededError:
+            if not completed:
+                self._mark_invalidated()
+            raise
         except Exception as e:
             if not completed:
                 self._mark_invalidated()
@@ -478,6 +488,10 @@ class BloombergApi(object):
             res = list(rec_events(self.session, process_ref, self._mark_invalidated, **kwargs))
             completed = not self.invalidated
             return res
+        except QuotaExceededError:
+            if not completed:
+                self._mark_invalidated()
+            raise
         except Exception as e:
             if not completed:
                 self._mark_invalidated()
@@ -567,6 +581,7 @@ class BloombergApi(object):
             def _consume_historical_event(ev: Any) -> int:
                 parsed = 0
                 for msg in ev:
+                    raise_if_quota_limit(msg)
                     if not msg.hasElement(blpapi.Name("securityData")):
                         continue
                     security = msg.getElement(blpapi.Name("securityData"))
@@ -599,6 +614,9 @@ class BloombergApi(object):
 
             # Process received events
             self._consume_bounded_events(_consume_historical_event, "Historical data request")
+        except QuotaExceededError:
+            self._mark_invalidated()
+            raise
         except Exception as e:
             self._mark_invalidated()
             logger.exception("Error while getting historical data")
@@ -668,6 +686,8 @@ class BloombergApi(object):
         # Log and filter out exceptions, keep successful lists
         safe_results: list[Any] = []
         for result in prices:
+            if isinstance(result, QuotaExceededError):
+                raise result
             if isinstance(result, Exception):
                 logger.exception("Error during intraday data fetch (async)", exc_info=result)
                 continue
@@ -794,6 +814,7 @@ class BloombergApi(object):
                 nonlocal last_result
                 parsed = 0
                 for msg in event:
+                    raise_if_quota_limit(msg)
                     resDict = json.loads(msg.toPy())
                     results = resDict.get("results", {})
                     for key, result in results.items():
@@ -809,6 +830,9 @@ class BloombergApi(object):
             if last_result and "idColumn" in last_result:
                 response["ID"] = last_result["idColumn"].get("values", [])
             return response
+        except QuotaExceededError:
+            self._mark_invalidated()
+            raise
         except Exception as e:
             self._mark_invalidated()
             logger.exception("Error while executing BQL query")

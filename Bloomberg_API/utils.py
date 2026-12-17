@@ -34,6 +34,21 @@ def resolve_pool_settings(config: Mapping[str, Any]) -> tuple[int, float]:
     return size, wait
 
 
+def resolve_quota_settings(config: Mapping[str, Any]) -> tuple[Optional[int], bool]:
+    """Return (daily hit budget or None, guard enabled); invalid never raises."""
+    budget: Optional[int] = None
+    raw_budget = config.get("BLOOMBERG_DAILY_HIT_BUDGET")
+    try:
+        if not isinstance(raw_budget, bool):
+            parsed_budget = int(str(raw_budget).strip())
+            if parsed_budget > 0:
+                budget = parsed_budget
+    except (TypeError, ValueError):
+        pass
+    enabled = str(config.get("BLOOMBERG_QUOTA_GUARD_ENABLED", "")).strip().lower() != "off"
+    return budget, enabled
+
+
 def fmt_dt(dt: Any, fmt: str = "%Y-%m-%d") -> str:
     """
     Format date string

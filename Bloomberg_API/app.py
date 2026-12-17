@@ -31,9 +31,14 @@ def _create_pooled_api() -> ApiBB:
     api = ApiBB()
     try:
         api.start()
-    except BaseException:
+    except BaseException as exc:
         try:
-            api.close()
+            confirmed = api.close()
+        except Exception:
+            confirmed = False
+        # Pool quarantines reserved slot when stop after native creation unconfirmed.
+        try:
+            setattr(exc, "stop_confirmed", confirmed)
         except Exception:
             pass
         raise

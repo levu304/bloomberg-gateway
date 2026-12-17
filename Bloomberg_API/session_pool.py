@@ -113,9 +113,18 @@ class SessionPool:
                 self._cond.wait(remaining)
         try:
             api = self._factory()
-        except BaseException:
+        except BaseException as exc:
             with self._cond:
-                self._slots_used -= 1
+                # Factory reports stop_confirmed=False when cleanup after native
+                # session creation could not confirm stop; quarantine the slot.
+                if getattr(exc, "stop_confirmed", True):
+                    self._slots_used -= 1
+                else:
+                    self._quarantined += 1
+                    logger.error(
+                        "Bloomberg session slot quarantined after unconfirmed stop; "
+                        "restart required to recover capacity"
+                    )
                 self._cond.notify_all()
             raise
         return Lease(self, api)

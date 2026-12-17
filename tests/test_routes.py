@@ -494,6 +494,28 @@ def test_index_intraday_releases_lookup_lease_before_blocked_fanout(
     pool.shutdown()
 
 
+def test_pooled_factory_failure_unconfirmed_stop_quarantines_slot(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingApiBB(FakeApiBB):
+        def start(self) -> None:
+            raise ConnectionError("Failed to start Bloomberg session")
+
+        def close(self) -> bool:
+            self.closed = True
+            return False
+
+    monkeypatch.setattr(app_module, "ApiBB", FailingApiBB)
+    pool = SessionPool(app_module._create_pooled_api, size=1, wait_seconds=0.1)
+    monkeypatch.setattr(app_module, "session_pool", pool)
+    response = client.get("/getField?tickers=ACB&fields=PX_LAST")
+    assert response.status_code == 200
+    assert "Failed to start" in str(response.get_json())
+    assert FakeApiBB.instances[0].closed is True
+    assert pool.slots_used == 1
+    assert pool.quarantined_count == 1
+
+
 def test_pooled_route_after_pool_shutdown_returns_connection_error(
     client: FlaskClient,
 ) -> None:

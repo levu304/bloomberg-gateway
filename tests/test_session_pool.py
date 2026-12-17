@@ -104,6 +104,22 @@ def test_pool_factory_failure_frees_reserved_slot() -> None:
     pool.shutdown()
 
 
+def test_pool_quarantines_slot_when_factory_cleanup_unconfirmed() -> None:
+    def factory() -> FakeApi:
+        error = RuntimeError("cannot start")
+        setattr(error, "stop_confirmed", False)
+        raise error
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.1)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        pool.acquire()
+    assert pool.slots_used == 1
+    assert pool.quarantined_count == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    pool.shutdown()
+
+
 def test_pool_single_release_only() -> None:
     pool = SessionPool(FakeApi, size=1, wait_seconds=0.2)
     lease = pool.acquire()

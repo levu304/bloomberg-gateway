@@ -109,7 +109,8 @@ class BloombergApi(object):
             or getattr(self, "_stopped", False)
         ):
             if getattr(self, "session", None) is not None and not getattr(self, "_stopped", True):
-                self._stop_session("session refresh")
+                if not self._stop_session("session refresh"):
+                    raise ConnectionError("Bloomberg session stop could not be confirmed")
             self._create_session()
         session = self.session
         assert session is not None
@@ -119,6 +120,7 @@ class BloombergApi(object):
                 self._started = bool(started)
             except Exception as e:
                 self._started = False
+                self._mark_invalidated()
                 logger.exception("Exception when starting Bloomberg session")
                 raise ConnectionError("Failed to start Bloomberg session") from e
             if not self._started:
@@ -133,6 +135,7 @@ class BloombergApi(object):
                     logger.info(f"Failed to connect to Bloomberg:\n{msg}")
                 except Exception:
                     logger.info("Failed to connect to Bloomberg and no diagnostic events available")
+                self._mark_invalidated()
                 raise ConnectionError("Failed to start Bloomberg session")
             logger.debug(f"Started {self!r}")
 

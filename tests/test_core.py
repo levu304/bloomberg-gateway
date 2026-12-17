@@ -1446,6 +1446,54 @@ def test_blp1_start_raising_raises_connection_error(
     assert api._started is False
 
 
+def test_blp1_start_raising_marks_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=RuntimeError("boom"))
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+
+
+def test_blp1_start_false_marks_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession(start_result=False)
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to start Bloomberg session"):
+        api.start()
+    assert api.invalidated is True
+
+
+def test_blp1_refresh_stop_failure_blocks_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(start_result=True)
+    second = ScriptedSession(start_result=True)
+    created: list[ScriptedSession] = []
+
+    def factory(*args: Any, **kwargs: Any) -> ScriptedSession:
+        session = first if not created else second
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(blpapi, "Session", factory)
+    api = blp1_module.BloombergApi()
+    api.start()
+    api._mark_invalidated()
+    first._stop_error = RuntimeError("stop boom")
+    with pytest.raises(ConnectionError, match="stop could not be confirmed"):
+        api.start()
+    assert created == [first]
+    assert first.stop_calls == 1
+    assert api.invalidated is True
+    first._stop_error = None
+    api.start()
+    assert created == [first, second]
+    assert second.start_calls == 1
+
+
 def test_blp1_close_after_start_stops_once_and_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

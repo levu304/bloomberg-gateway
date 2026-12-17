@@ -17,6 +17,14 @@ The gateway SHALL create synchronous sessions lazily, lease each to at most one 
 - **WHEN** callers make overlapping synchronous requests
 - **THEN** no session has two borrowers and the gateway does not exceed configured capacity
 
+### Requirement: Pooled route leases end before JSON serialization
+Routes SHALL release their synchronous session leases before serializing response bodies to JSON. Response status and body SHALL remain unchanged.
+
+#### Scenario: Serialization does not occupy the only slot
+- **GIVEN** a one-slot pool and a route that has completed its Bloomberg work
+- **WHEN** JSON serialization blocks
+- **THEN** another request can acquire the slot while serialization remains blocked
+
 ### Requirement: Pool checkout has bounded wait
 The gateway SHALL default to two synchronous session slots per process and a one-second wait for a slot. Operators SHALL be able to configure both. Invalid values SHALL fall back to the corresponding default. Exhausted checkout SHALL use the existing route connection-error response without sending a Bloomberg request.
 
@@ -52,6 +60,17 @@ After an incomplete receive or a session failure that leaves reuse uncertain, th
 #### Scenario: Follow-on request within one route
 - **WHEN** index member lookup abandons its receive and the route proceeds to another synchronous request
 - **THEN** the next request does not use the invalidated session
+
+### Requirement: Failed service open prevents pooled reuse
+If a synchronous native service open returns false or raises, the gateway SHALL invalidate the pooled session and preserve the current call's existing result or error. It SHALL NOT automatically retry that call. The pool SHALL stop the session on release and SHALL NOT reuse it.
+
+#### Scenario: Failed service open with confirmed stop
+- **WHEN** service open fails on a leased session and native stop returns true on release
+- **THEN** the current call retains its existing result or error and the slot becomes available for a fresh session
+
+#### Scenario: Failed service open with unconfirmed stop
+- **WHEN** service open fails on a leased session and native stop returns false or raises on release
+- **THEN** the pool quarantines the slot without creating a replacement for it
 
 ### Requirement: Intraday work does not retain synchronous leases
 Direct tick and bar fetches SHALL NOT acquire a synchronous pool slot. Index tick and bar fetches SHALL release their synchronous lookup lease before starting intraday fan-out, which SHALL retain existing per-fetch session ownership. After the lookup lease ends, fan-out SHALL NOT call or read the released pooled wrapper; it SHALL use independently captured session configuration or a dedicated transient wrapper.

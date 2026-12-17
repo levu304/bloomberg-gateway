@@ -6,6 +6,7 @@ from typing import Any, ClassVar
 import app as app_module
 import pandas as pd
 import pytest
+from flask import jsonify
 from flask.testing import FlaskClient
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
@@ -436,6 +437,65 @@ def test_sync_route_releases_lease_after_serialization_failure(
     pool: SessionPool = app_module.session_pool
     assert pool.idle_count == 1
     assert client.get("/getField?tickers=ACB&fields=PX_LAST").status_code == 200
+
+
+_SYNC_POOLED_CASES: list[tuple[str, str]] = [
+    ("/getFieldSearch?search=volume", "field_search"),
+    ("/getIndexMember/VNINDEX", "getIndexMembers"),
+    ("/getField?tickers=ACB&fields=PX_LAST", "get_field_data"),
+    ("/getBulk?tickers=ACB&fields=PX_LAST", "get_bulk_data"),
+    ("/getSedol?tickers=ACB", "get_field_data"),
+    (
+        "/getHistorical?tickers=ACB&fields=PX_LAST&start_date=20240101&end_date=20240102",
+        "get_historical_data",
+    ),
+    (
+        "/getIndexHistorical?indices=VNINDEX&fields=PX_LAST&start_date=20240101&end_date=20240102",
+        "get_historical_data_by_index",
+    ),
+    ("/getIndexField?indices=VNINDEX&fields=PX_LAST", "get_field_data_by_index"),
+    ("/getIndexBulk?indices=VNINDEX&fields=PX_LAST", "get_bulk_data_by_index"),
+    ("/ACB/vwap?start_time=09:00:00", "get_field_data"),
+    ("/getBQL?expression=PX_LAST", "get_bql_data"),
+]
+
+
+@pytest.mark.parametrize(("path", "method"), _SYNC_POOLED_CASES)
+def test_sync_route_releases_lease_before_blocked_serialization(
+    monkeypatch: pytest.MonkeyPatch, path: str, method: str
+) -> None:
+    entered = threading.Event()
+    allow_finish = threading.Event()
+
+    def blocking_jsonify(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        allow_finish.wait(timeout=5)
+        return jsonify(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "ApiBB", FakeApiBB)
+    monkeypatch.setattr(app_module, "StockInfoReportGenerator", FakeReportGenerator)
+    monkeypatch.setattr(app_module, "jsonify", blocking_jsonify)
+    pool = _install_test_pool(monkeypatch, size=1)
+    result: dict[str, Any] = {}
+
+    def run_request() -> None:
+        with app_module.app.test_client() as test_client:
+            response = test_client.get(path)
+            result["status"] = response.status_code
+            result["json"] = response.get_json()
+
+    thread = threading.Thread(target=run_request)
+    thread.start()
+    try:
+        assert entered.wait(timeout=5)
+        with pool.acquire() as api:
+            assert api is FakeApiBB.instances[0]
+    finally:
+        allow_finish.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result == {"status": 200, "json": {"method": method}}
+    pool.shutdown()
 
 
 def test_direct_intraday_route_bypasses_pool_and_closes_wrapper(

@@ -319,7 +319,7 @@ class ScriptedSession:
         try_events: Optional[Iterable[ScriptedEvent]] = None,
         start_result: Union[bool, BaseException] = True,
         start_async_result: Union[bool, BaseException] = True,
-        open_service_result: Union[bool, Mapping[str, bool]] = True,
+        open_service_result: Union[bool, Mapping[str, bool], BaseException] = True,
         send_error: Optional[BaseException] = None,
         try_error: Optional[BaseException] = None,
         stop_error: Optional[BaseException] = None,
@@ -387,6 +387,8 @@ class ScriptedSession:
 
     def openService(self, service_name: str) -> bool:
         self.open_service_calls.append(service_name)
+        if isinstance(self._open_service_result, BaseException):
+            raise self._open_service_result
         if isinstance(self._open_service_result, Mapping):
             return bool(self._open_service_result.get(service_name, False))
         return bool(self._open_service_result)
@@ -1853,6 +1855,116 @@ def test_pooled_native_stop_false_quarantines_slot(
     pool = SessionPool(factory, size=1, wait_seconds=0.1)
     with pool.acquire() as api:
         api._mark_invalidated()
+    assert session.stop_calls == 1
+    assert pool.quarantined_count == 1
+    assert pool.slots_used == 1
+    with pytest.raises(ConnectionError, match="pool exhausted"):
+        pool.acquire()
+    pool.shutdown()
+
+
+_OPEN_FAILURE_CASES: list[tuple[str, str, Any]] = [
+    ("field_search", "//blp/apiflds", []),
+    ("get_field_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_bulk_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_historical_data", "//blp/refdata", "Failed to open //blp/refdata"),
+    ("get_bql_data", "//blp/bqlsvc", "Failed to open //blp/bqlsvc"),
+]
+
+
+def _call_sync_method(api: blp1_module.BloombergApi, method: str) -> Any:
+    if method == "field_search":
+        return api.field_search("volume")
+    if method == "get_field_data":
+        return api.get_field_data(["ACB VN Equity"], ["PX_LAST"])
+    if method == "get_bulk_data":
+        return api.get_bulk_data(["ACB VN Equity"], ["PX_LAST"])
+    if method == "get_historical_data":
+        return api.get_historical_data(["ACB VN Equity"], ["PX_LAST"], "20240101", "20240102")
+    return api.get_bql_data(expression="get(id)")
+
+
+@pytest.mark.parametrize(("method", "service", "expected"), _OPEN_FAILURE_CASES)
+def test_service_open_false_invalidates_without_retry(
+    monkeypatch: pytest.MonkeyPatch, method: str, service: str, expected: Any
+) -> None:
+    session = ScriptedSession(open_service_result=False)
+    api = _make_api(monkeypatch, session)
+    assert _call_sync_method(api, method) == expected
+    assert api.invalidated is True
+    assert session.open_service_calls == [service]
+    assert session.sent_requests == []
+
+
+@pytest.mark.parametrize(("method", "service", "expected"), _OPEN_FAILURE_CASES)
+def test_service_open_raise_invalidates_and_preserves_error(
+    monkeypatch: pytest.MonkeyPatch, method: str, service: str, expected: Any
+) -> None:
+    session = ScriptedSession(open_service_result=RuntimeError("open boom"))
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(RuntimeError, match="open boom"):
+        _call_sync_method(api, method)
+    assert api.invalidated is True
+    assert session.open_service_calls == [service]
+    assert session.sent_requests == []
+
+
+def test_pooled_service_open_false_fresh_checkout_after_confirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = ScriptedSession(open_service_result=False)
+    second = ScriptedSession(
+        [
+            ScriptedEvent(
+                blpapi.Event.RESPONSE,
+                [_ref_message("FPT VN Equity", [el("PX_LAST", 42)])],
+            )
+        ]
+    )
+    created = _distinct_factory(monkeypatch, [first, second])
+
+    def factory() -> blp1_module.ApiBB:
+        api = blp1_module.ApiBB()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.2)
+    with pool.acquire() as api:
+        assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == "Failed to open //blp/refdata"
+        assert api.invalidated is True
+    assert first.stop_calls == 1
+    assert pool.slots_used == 0
+    assert pool.quarantined_count == 0
+    with pool.acquire() as api:
+        assert api.get_field_data(["FPT VN Equity"], ["PX_LAST"]) == [
+            {"ticker": "FPT VN Equity", "PX_LAST": 42.0}
+        ]
+    assert created == [first, second]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("stop_result", "stop_error"), [(False, None), (True, RuntimeError("stop boom"))]
+)
+def test_pooled_service_open_false_quarantines_after_unconfirmed_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_result: bool,
+    stop_error: Optional[BaseException],
+) -> None:
+    session = ScriptedSession(
+        open_service_result=False, stop_result=stop_result, stop_error=stop_error
+    )
+    monkeypatch.setattr(blpapi, "Session", _session_factory(session))
+
+    def factory() -> blp1_module.BloombergApi:
+        api = blp1_module.BloombergApi()
+        api.start()
+        return api
+
+    pool = SessionPool(factory, size=1, wait_seconds=0.1)
+    with pool.acquire() as api:
+        assert api.get_field_data(["ACB VN Equity"], ["PX_LAST"]) == "Failed to open //blp/refdata"
+        assert api.invalidated is True
     assert session.stop_calls == 1
     assert pool.quarantined_count == 1
     assert pool.slots_used == 1

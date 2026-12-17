@@ -50,6 +50,17 @@ class BloombergApi(object):
     def _mark_invalidated(self) -> None:
         self._invalidated = True
 
+    def _open_service(self, service: str) -> bool:
+        """Open a service; a false return or raise invalidates this session."""
+        try:
+            opened = self.session.openService(service)
+        except Exception:
+            self._mark_invalidated()
+            raise
+        if not opened:
+            self._mark_invalidated()
+        return bool(opened)
+
     def _stop_session(self, cause: str) -> bool:
         session = getattr(self, "session", None)
         if session is None or getattr(self, "_stopped", True):
@@ -213,7 +224,7 @@ class BloombergApi(object):
             search_spec: search keyword
         """
         rows: list[dict[str, Any]] = []
-        if self.session.openService("//blp/apiflds"):
+        if self._open_service("//blp/apiflds"):
             apifldsService = self.session.getService("//blp/apiflds")
 
             request = apifldsService.createRequest("FieldSearchRequest")
@@ -328,7 +339,7 @@ class BloombergApi(object):
         if isinstance(flds, str):
             flds = [flds]
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         svc = self.session.getService("//blp/refdata")
@@ -405,7 +416,7 @@ class BloombergApi(object):
         if isinstance(flds, str):
             flds = [flds]
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         svc = self.session.getService("//blp/refdata")
@@ -471,7 +482,7 @@ class BloombergApi(object):
         end_date = utils.fmt_dt(end_date, fmt="%Y%m%d")
         start_date = utils.fmt_dt(start_date, fmt="%Y%m%d")
 
-        if not self.session.openService("//blp/refdata"):
+        if not self._open_service("//blp/refdata"):
             return "Failed to open //blp/refdata"
 
         refDataService = self.session.getService("//blp/refdata")
@@ -653,7 +664,7 @@ class BloombergApi(object):
                 "PRICE_LAST_TIME_RT",
             }
 
-        if not self.session.openService("//blp/mktdata"):
+        if not self._open_service("//blp/mktdata"):
             checkFailures(self.session)
             return "Failed to openSerivce //blp/mktdata"  # type: ignore[return-value]  # generator early-exit
 
@@ -721,7 +732,7 @@ class BloombergApi(object):
         Args:
             expression: str
         """
-        if not self.session.openService("//blp/bqlsvc"):
+        if not self._open_service("//blp/bqlsvc"):
             return "Failed to open //blp/bqlsvc"
 
         svc = self.session.getService("//blp/bqlsvc")

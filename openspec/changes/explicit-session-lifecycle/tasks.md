@@ -35,3 +35,8 @@
 - [x] 6.2 Validate missing `indices` before checkout on the three synchronous index routes. Test exact status and JSON body with an unavailable pool and assert checkout is never called. Retain intraday validation coverage.
 - [x] 6.3 Narrow `/getInfo` leases to its bond and reference Bloomberg calls. With a one-slot fake pool and a blocked FireAnt response, verify another request can acquire the slot after bond lookup. Verify lease release on Bloomberg errors and preserve existing successful report output.
 - [x] 6.4 Run the fake-backed quality gates after 6.1-6.3 and record results before requesting review.
+
+## 7. PR #69 review follow-ups
+
+- [x] 7.1 Invalidate pooled sessions when a synchronous native service open returns false or raises. Cover field search, reference field and bulk data, historical data, and BQL. Preserve existing results and errors without retry. Test fresh checkout after confirmed stop and quarantine after unconfirmed stop.
+- [x] 7.2 Release synchronous route leases before JSON serialization. With a one-slot pool and blocked serialization, verify another checkout succeeds. Verify successful response status and JSON body stay unchanged and serialization failures leave no lease held.

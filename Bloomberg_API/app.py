@@ -68,7 +68,8 @@ session_pool = SessionPool(_create_pooled_api, size=_pool_size, wait_seconds=_po
 def field_search() -> Response:
     try:
         with session_pool.acquire() as api:
-            return jsonify(api.field_search(request.args.get("search", type=str)))
+            data = api.field_search(request.args.get("search", type=str))
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -79,7 +80,8 @@ def field_search() -> Response:
 def get_index_member(index_name: str) -> Response:
     try:
         with session_pool.acquire() as api:
-            return jsonify(api.getIndexMembers(index_name))
+            data = api.getIndexMembers(index_name)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -100,7 +102,8 @@ def get_field_data() -> Union[Response, tuple[Response, int]]:
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
         with session_pool.acquire() as api:
-            return jsonify(api.get_field_data(tickers=tickers, flds=fields, **optional_params))
+            data = api.get_field_data(tickers=tickers, flds=fields, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
@@ -123,7 +126,8 @@ def get_bulk_data() -> Union[Response, tuple[Response, int]]:
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
         with session_pool.acquire() as api:
-            return jsonify(api.get_bulk_data(tickers=tickers, flds=fields, **optional_params))
+            data = api.get_bulk_data(tickers=tickers, flds=fields, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e)), 400
     except ConnectionError as c:
@@ -137,7 +141,8 @@ def get_sedol() -> Response:
 
     try:
         with session_pool.acquire() as api:
-            return jsonify(api.get_field_data(tickers=tickers, flds=fields))
+            data = api.get_field_data(tickers=tickers, flds=fields)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -154,15 +159,14 @@ def get_historical_data() -> Response:
 
     try:
         with session_pool.acquire() as api:
-            return jsonify(
-                api.get_historical_data(
-                    tickers=tickers,
-                    fields=fields,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust=adjust,
-                )
+            data = api.get_historical_data(
+                tickers=tickers,
+                fields=fields,
+                start_date=start_date,
+                end_date=end_date,
+                adjust=adjust,
             )
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -247,15 +251,14 @@ def get_historical_data_by_index() -> Response:
         return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
-            return jsonify(
-                api.get_historical_data_by_index(
-                    indices=indices,
-                    fields=fields,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust=adjust,
-                )
+            data = api.get_historical_data_by_index(
+                indices=indices,
+                fields=fields,
+                start_date=start_date,
+                end_date=end_date,
+                adjust=adjust,
             )
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -278,9 +281,8 @@ def get_field_data_by_index() -> Response:
         return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
-            return jsonify(
-                api.get_field_data_by_index(indices=indices, flds=fields, **optional_params)
-            )
+            data = api.get_field_data_by_index(indices=indices, flds=fields, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -302,9 +304,8 @@ def get_bulk_data_by_index() -> Response:
         return jsonify("Please provide index(es)!")
     try:
         with session_pool.acquire() as api:
-            return jsonify(
-                api.get_bulk_data_by_index(indices=indices, flds=fields, **optional_params)
-            )
+            data = api.get_bulk_data_by_index(indices=indices, flds=fields, **optional_params)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -386,11 +387,10 @@ def get_ticker_vwap_by_time(ticker: str) -> Response:
     start_time = request.args.get("start_time", type=str, default=None)
     try:
         with session_pool.acquire() as api:
-            return jsonify(
-                api.get_field_data(
-                    ticker + " VN Equity", flds="EQY_WEIGHTED_AVG_PX", VWAP_START_TIME=start_time
-                )
+            data = api.get_field_data(
+                ticker + " VN Equity", flds="EQY_WEIGHTED_AVG_PX", VWAP_START_TIME=start_time
             )
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:
@@ -413,7 +413,8 @@ def get_bql() -> Response:
     expression = request.args.get("expression", type=str)
     try:
         with session_pool.acquire() as api:
-            return jsonify(api.get_bql_data(expression))
+            data = api.get_bql_data(expression)
+        return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
     except ConnectionError as c:

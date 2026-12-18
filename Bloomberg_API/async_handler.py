@@ -303,10 +303,16 @@ async def process_intra(
 
     Returns ``(prices, stop_confirmed)``. Cleanup runs on every path and
     never replaces the fetch outcome: a stop that raises or returns false
-    is logged and reported as ``stop_confirmed=False`` (attached to a
-    raised fetch error as ``stop_confirmed``), so admission control can
-    quarantine capacity whose session may still be live until restart.
+    is logged and reported as ``stop_confirmed=False``, so admission
+    control can quarantine capacity whose session may still be live until
+    restart. Callers may pass ``stop_outcome={}`` to receive the same
+    confirmation in worker-owned state: it is written before any raised
+    outcome (including cancellation) escapes, so admission need not rely
+    on exception attributes surviving task or gather boundaries (on
+    Python 3.10 a cancelled task hands its awaiter a fresh
+    ``CancelledError`` without custom attributes).
     """
+    stop_outcome = kwargs.pop("stop_outcome", None)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
@@ -353,10 +359,8 @@ async def process_intra(
             ticker,
             stopped,
         )
+    if isinstance(stop_outcome, dict):
+        stop_outcome["stop_confirmed"] = bool(stopped)
     if outcome is not None:
-        try:
-            setattr(outcome, "stop_confirmed", bool(stopped))
-        except Exception:
-            pass
         raise outcome
     return cast(list[dict[str, Any]], result), bool(stopped)

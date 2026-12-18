@@ -197,6 +197,12 @@ Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap 
 - **THEN** the server logs the cleanup failure, does not reuse that permit, and admits work only against remaining capacity
 - **AND** if both permits are quarantined, queued and subsequent native work fail with a connection error without creating a session
 
+#### Scenario: Cancellation preserves cleanup-dependent capacity
+
+- **WHEN** a running native intraday request is cancelled on Python 3.10 or 3.11
+- **THEN** cancellation propagates and the permit remains held until cleanup finishes
+- **AND** confirmed shutdown restores the permit, while unconfirmed shutdown quarantines it until process restart
+
 #### Scenario: All intraday requests fail
 
 - **WHEN** every per-ticker intraday request in a call fails

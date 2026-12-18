@@ -39,6 +39,22 @@ class NativeSessionLimiter(Protocol):
         ...
 
 
+def _settle_permit(limiter: NativeSessionLimiter, stop_confirmed: Optional[bool]) -> None:
+    """Settle one acquired permit once from its recorded cleanup outcome.
+
+    Only an explicit ``False`` (unconfirmed stop) quarantines; ``True``
+    and ``None`` (no native session ran, e.g. admission-time failure
+    inside the callee) release. Limiters without ``quarantine`` (plain
+    per-call semaphores) always release, preserving Flask policy.
+    """
+    if stop_confirmed is False:
+        quarantine = getattr(limiter, "quarantine", None)
+        if callable(quarantine):
+            quarantine()
+            return
+    limiter.release()
+
+
 class BloombergApi(object):
     def __init__(self) -> None:
         self.session: blpapi.Session = cast(blpapi.Session, None)
@@ -771,36 +787,33 @@ class BloombergApi(object):
 
         async def _bounded(ticker: str, event_type: Union[str, list[str]]) -> list[dict[str, Any]]:
             # Awaited acquire (not `async with`) so the explicit cleanup
-            # outcome can decide the permit: release on confirmed stop,
-            # quarantine on unconfirmed stop. process_intra stops the
-            # native session before returning, so the outcome is known
-            # before any permit changes hands. Plain semaphores (the
+            # outcome can decide the permit exactly once: release on
+            # confirmed stop, quarantine on unconfirmed stop.
+            # process_intra stops the native session before returning or
+            # raising, and records confirmation in this worker-owned dict
+            # before any outcome escapes, so settlement never depends on
+            # exception attributes surviving cancellation (Python 3.10
+            # drops them across task boundaries). Plain semaphores (the
             # per-call Flask bound) have no quarantine hook and always
             # release. Admission failure (all permits quarantined) raises
-            # ConnectionError before any session is created.
+            # ConnectionError before any session is created; cancellation
+            # while queued spends no permit.
             await limiter.acquire()
+            stop_outcome: dict[str, bool] = {}
+            prices: list[dict[str, Any]]
             try:
                 prices, stop_confirmed = await process_intra(
-                    self.sessionOptions, data_type, ticker, event_type, **kwargs
+                    self.sessionOptions,
+                    data_type,
+                    ticker,
+                    event_type,
+                    stop_outcome=stop_outcome,
+                    **kwargs,
                 )
-            except BaseException as exc:
-                if getattr(exc, "stop_confirmed", True):
-                    limiter.release()
-                else:
-                    quarantine = getattr(limiter, "quarantine", None)
-                    if callable(quarantine):
-                        quarantine()
-                    else:
-                        limiter.release()
+            except BaseException:
+                _settle_permit(limiter, stop_outcome.get("stop_confirmed"))
                 raise
-            if stop_confirmed:
-                limiter.release()
-            else:
-                quarantine = getattr(limiter, "quarantine", None)
-                if callable(quarantine):
-                    quarantine()
-                else:
-                    limiter.release()
+            _settle_permit(limiter, stop_outcome.get("stop_confirmed", stop_confirmed))
             return prices
 
         if data_type == "tick":

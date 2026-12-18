@@ -435,6 +435,7 @@ class ScriptedAsyncSession:
     start_async_result: ClassVar[bool] = True
     stop_result: ClassVar[bool] = True
     stop_raises: ClassVar[Optional[BaseException]] = None
+    started_event: ClassVar[Optional[asyncio.Event]] = None
     instances: ClassVar[list["ScriptedAsyncSession"]] = []
 
     def __init__(self, options: Any = None, handler: Any = None) -> None:
@@ -447,6 +448,9 @@ class ScriptedAsyncSession:
         type(self).instances.append(self)
 
     def startAsync(self) -> bool:
+        started = type(self).started_event
+        if started is not None:
+            started.set()
         if not type(self).start_async_result:
             return False
         for event in type(self).events_to_drive:
@@ -3567,11 +3571,13 @@ def _reset_async_session(
     start_async_result: bool = True,
     stop_result: bool = True,
     stop_raises: Optional[BaseException] = None,
+    started_event: Optional[asyncio.Event] = None,
 ) -> None:
     monkeypatch.setattr(ScriptedAsyncSession, "events_to_drive", events)
     monkeypatch.setattr(ScriptedAsyncSession, "start_async_result", start_async_result)
     monkeypatch.setattr(ScriptedAsyncSession, "stop_result", stop_result)
     monkeypatch.setattr(ScriptedAsyncSession, "stop_raises", stop_raises)
+    monkeypatch.setattr(ScriptedAsyncSession, "started_event", started_event)
     monkeypatch.setattr(ScriptedAsyncSession, "instances", [])
     monkeypatch.setattr(blpapi, "Session", ScriptedAsyncSession)
 
@@ -3886,8 +3892,9 @@ def test_process_intra_unconfirmed_stop_preserves_success_and_reports_outcome(
 def test_process_intra_unconfirmed_stop_does_not_mask_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # WHY (14.1): the original outcome wins; an unconfirmed stop rides on
-    # the raised error (stop_confirmed=False) so admission can quarantine.
+    # WHY (14.1/15.1): the original outcome wins; the unconfirmed stop is
+    # reported through the caller-owned outcome holder so admission can
+    # quarantine without depending on exception attributes (15.2).
     _reset_async_session(
         monkeypatch,
         [
@@ -3898,34 +3905,81 @@ def test_process_intra_unconfirmed_stop_does_not_mask_connection_error(
         ],
         stop_raises=RuntimeError("stop boom"),
     )
-    with pytest.raises(ConnectionError, match="SessionStartupFailure") as excinfo:
-        asyncio.run(process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"]))
-    assert getattr(excinfo.value, "stop_confirmed", True) is False
-    assert "stop boom" not in str(excinfo.value)
+    outcome: dict[str, bool] = {}
+    with pytest.raises(ConnectionError, match="SessionStartupFailure"):
+        asyncio.run(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], stop_outcome=outcome)
+        )
+    assert outcome == {"stop_confirmed": False}
     assert ScriptedAsyncSession.instances[0].stop_calls == 1
 
 
-def test_process_intra_cancellation_with_unconfirmed_stop_marks_error(
+def test_process_intra_cancellation_unconfirmed_stop_records_outcome(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # WHY (14.1): cancellation must propagate unchanged; the unconfirmed
-    # stop is attached for admission quarantine, never replacing it.
-    _reset_async_session(monkeypatch, [], stop_result=False)
-
-    async def run() -> BaseException:
+    # WHY (15.1): cancellation must propagate unchanged and cleanup must
+    # still decide capacity. The outcome rides the caller-owned holder,
+    # not the exception: on Python 3.10 a cancelled task hands its awaiter
+    # a fresh CancelledError, dropping custom attributes. The started
+    # signal replaces elapsed sleeps, so cancellation lands after native
+    # startup and before any response.
+    async def run() -> tuple[BaseException, dict[str, bool]]:
+        started = asyncio.Event()
+        _reset_async_session(monkeypatch, [], stop_result=False, started_event=started)
+        outcome: dict[str, bool] = {}
         task = asyncio.create_task(
-            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], timeout=60.0)
+            process_intra(
+                blpapi.SessionOptions(),
+                "tick",
+                "ACB",
+                ["TRADE"],
+                timeout=60.0,
+                stop_outcome=outcome,
+            )
         )
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(started.wait(), timeout=2)
         task.cancel()
         try:
             await task
         except BaseException as exc:
-            return exc
+            return exc, outcome
         raise AssertionError("cancelled task must raise")
 
     with caplog.at_level(logging.ERROR, logger="async_handler"):
-        err = asyncio.run(run())
+        err, outcome = asyncio.run(run())
     assert isinstance(err, asyncio.CancelledError)
-    assert getattr(err, "stop_confirmed", True) is False
+    assert outcome == {"stop_confirmed": False}
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+def test_process_intra_cancellation_confirmed_stop_records_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (15.1): confirmed cleanup after cancellation restores capacity;
+    # the holder must say so explicitly, not merely omit a failure mark.
+    async def run() -> tuple[BaseException, dict[str, bool]]:
+        started = asyncio.Event()
+        _reset_async_session(monkeypatch, [], stop_result=True, started_event=started)
+        outcome: dict[str, bool] = {}
+        task = asyncio.create_task(
+            process_intra(
+                blpapi.SessionOptions(),
+                "tick",
+                "ACB",
+                ["TRADE"],
+                timeout=60.0,
+                stop_outcome=outcome,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        try:
+            await task
+        except BaseException as exc:
+            return exc, outcome
+        raise AssertionError("cancelled task must raise")
+
+    err, outcome = asyncio.run(run())
+    assert isinstance(err, asyncio.CancelledError)
+    assert outcome == {"stop_confirmed": True}
     assert ScriptedAsyncSession.instances[0].stop_calls == 1

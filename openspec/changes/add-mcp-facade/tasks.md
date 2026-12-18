@@ -116,3 +116,9 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 14.2 Propagate cleanup outcomes to MCP admission control, preserve original request outcomes, and document restart as the recovery for quarantined capacity. Preserve the Flask session-limit policy.
 - [x] 14.3 Reject reversed explicit windows in the shared validator. Test MCP and REST bars and ticks for validation before native work. Cover equal timestamps and one-sided defaults to preserve existing behavior.
 - [x] 14.4 Run targeted MCP and Flask regressions and strict OpenSpec validation before review.
+
+## 15. PR #85 Python 3.10 CI Follow-up
+
+- [x] 15.1 Replace the cross-task cancellation attribute assertion with a regression through MCP fan-out and the real native coroutine, using a scripted native session. Cancel after native startup. Assert cancellation propagates, unconfirmed stop leaves only one usable permit across bars and ticks, and confirmed stop restores both permits. Assert queued cancellation does not spend capacity. Use synchronization signals rather than elapsed sleeps.
+- [x] 15.2 Report native cleanup outcome in worker-owned state and settle each acquired MCP permit once after cleanup. Do not rely on metadata surviving cancellation. Preserve original outcomes and Flask's per-call session-limit policy.
+- [ ] 15.3 Run targeted cancellation, MCP, and Flask regressions on Python 3.10 and 3.11 and strict OpenSpec validation. Confirm both PR quality-gates matrix jobs pass before closing the follow-up.

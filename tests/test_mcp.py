@@ -9,7 +9,16 @@ from typing import Any
 import blpapi
 import pytest
 from session_pool import SessionPool
-from test_core import ScriptedEvent, ScriptedMessage, ScriptedSession, _make_api, _make_apibb, el
+from test_core import (
+    ScriptedAsyncSession,
+    ScriptedEvent,
+    ScriptedMessage,
+    ScriptedSession,
+    _make_api,
+    _make_apibb,
+    _reset_async_session,
+    el,
+)
 from utils import create_session_pool
 
 # --- 2.1 shared pool settings/factory ---------------------------------------
@@ -1798,9 +1807,10 @@ def test_unconfirmed_stop_after_error_preserves_original_and_quarantines(
         ) -> Any:
             state["starts"] += 1
             if mode["fail"]:
-                err = ConnectionError("session down")
-                setattr(err, "stop_confirmed", False)
-                raise err
+                outcome = _kwargs.get("stop_outcome")
+                if isinstance(outcome, dict):
+                    outcome["stop_confirmed"] = False
+                raise ConnectionError("session down")
             return ([{"ticker": ticker, "type": event_type}], True)
 
         monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
@@ -1843,9 +1853,10 @@ def test_unconfirmed_stop_on_cancellation_quarantines_permit(
                 await release.wait()
             except asyncio.CancelledError:
                 state["stops"] += 1
-                err = asyncio.CancelledError()
-                setattr(err, "stop_confirmed", False)
-                raise err
+                outcome = _kwargs.get("stop_outcome")
+                if isinstance(outcome, dict):
+                    outcome["stop_confirmed"] = False
+                raise
             return ([{"ticker": ticker, "type": event_type}], True)
 
         monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
@@ -1896,9 +1907,10 @@ def test_confirmed_stop_after_error_restores_both_permits(
         ) -> Any:
             state["starts"] += 1
             if state["starts"] == 1:
-                err = ConnectionError("session down")
-                setattr(err, "stop_confirmed", True)
-                raise err
+                outcome = _kwargs.get("stop_outcome")
+                if isinstance(outcome, dict):
+                    outcome["stop_confirmed"] = True
+                raise ConnectionError("session down")
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
             if state["active"] == 2:
@@ -1935,6 +1947,206 @@ def test_confirmed_stop_after_error_restores_both_permits(
     state = asyncio.run(run())
     assert state["starts"] == 3
     assert state["peak"] == 2
+
+
+# --- 15.1 real native coroutine through MCP fan-out ---------------------------
+
+
+async def _wait_for_condition(predicate: Any, timeout: float = 2.0) -> None:
+    # Synchronization by loop turns, not elapsed time: yields until the
+    # condition holds, bounded by wait_for at call sites via deadline loop.
+    async def _poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(_poll(), timeout=timeout)
+
+
+def _real_native_api(monkeypatch: pytest.MonkeyPatch) -> Any:
+    api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+    return api
+
+
+def _release_native_session(index: int) -> None:
+    # The scripted session received the handler bound method; its __self__
+    # is the Intraday*EventHandler whose bEnd releases process_intra.
+    handler = ScriptedAsyncSession.instances[index].handler.__self__
+    handler.bEnd = True
+
+
+def test_real_native_cancelled_unconfirmed_stop_leaves_one_permit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # WHY (15.1): cancellation after native startup must propagate, and
+    # its unconfirmed stop must quarantine exactly one permit across bar
+    # and tick fan-out, through the real process_intra coroutine. The
+    # holder (15.2), not exception metadata, carries the outcome on 3.10.
+    _reset_native_limiter()
+    import blp1  # noqa: F401  (real process_intra: intentionally unpatched)
+
+    async def run() -> dict[str, Any]:
+        started = asyncio.Event()
+        _reset_async_session(monkeypatch, [], stop_result=False, started_event=started)
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(monkeypatch, [], stop_result=False, started_event=started)
+
+        def factory() -> Any:
+            return api
+
+        doomed = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        doomed.cancel()
+        await asyncio.gather(doomed, return_exceptions=True)
+        assert doomed.cancelled()
+        assert ScriptedAsyncSession.instances[0].stop_calls == 1
+        limiter = mcp_tools._native_session_slot()
+        assert limiter.quarantined_count == 1
+
+        # Healthy stop from here: overlapping bar+tick may use only the
+        # one remaining permit, so exactly one new native session starts.
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_result", True)
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 2)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(ScriptedAsyncSession.instances) == 2
+        _release_native_session(1)
+        # The queued fan-out may start only after the first cleanup:
+        # its native session appears with the first already stopped.
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 3)
+        assert ScriptedAsyncSession.instances[1].stop_calls == 1
+        _release_native_session(2)
+        await asyncio.wait_for(asyncio.gather(bar_task, tick_task), timeout=2)
+        return {"instances": len(ScriptedAsyncSession.instances)}
+
+    with caplog.at_level(logging.ERROR, logger="mcp_tools"):
+        state = asyncio.run(run())
+    assert state["instances"] == 3
+    assert "quarantined" in caplog.text
+    assert "restart" in caplog.text
+
+
+def test_real_native_cancelled_confirmed_stop_restores_both_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (15.1): confirmed cleanup after cancellation restores full
+    # capacity: overlapping bar and tick fan-out both start native
+    # sessions again, concurrently.
+    _reset_native_limiter()
+
+    async def run() -> int:
+        started = asyncio.Event()
+        _reset_async_session(monkeypatch, [], stop_result=True, started_event=started)
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(monkeypatch, [], stop_result=True, started_event=started)
+
+        def factory() -> Any:
+            return api
+
+        doomed = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        doomed.cancel()
+        await asyncio.gather(doomed, return_exceptions=True)
+        assert doomed.cancelled()
+        assert ScriptedAsyncSession.instances[0].stop_calls == 1
+        assert mcp_tools._native_session_slot().quarantined_count == 0
+
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 3)
+        # Both new sessions are live before either is released.
+        assert len(ScriptedAsyncSession.instances) == 3
+        _release_native_session(1)
+        _release_native_session(2)
+        await asyncio.wait_for(asyncio.gather(bar_task, tick_task), timeout=2)
+        return len(ScriptedAsyncSession.instances)
+
+    assert asyncio.run(run()) == 3
+
+
+def test_real_native_queued_cancellation_does_not_spend_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (15.1): a worker cancelled while waiting for a permit never
+    # created a session and must not spend or corrupt capacity; after
+    # the running pair cleans up confirmed, both permits serve again.
+    _reset_native_limiter()
+
+    async def run() -> int:
+        _reset_async_session(monkeypatch, [], stop_result=True)
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(monkeypatch, [], stop_result=True)
+
+        def factory() -> Any:
+            return api
+
+        first = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA", "BBB"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 2)
+        queued = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        limiter = mcp_tools._native_session_slot()
+        await _wait_for_condition(lambda: len(limiter._waiters) >= 1)
+        queued.cancel()
+        await asyncio.gather(queued, return_exceptions=True)
+        assert queued.cancelled()
+        assert len(ScriptedAsyncSession.instances) == 2
+        assert limiter.quarantined_count == 0
+
+        _release_native_session(0)
+        _release_native_session(1)
+        await asyncio.wait_for(first, timeout=2)
+
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["DDD"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["EEE"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 4)
+        assert len(ScriptedAsyncSession.instances) == 4
+        _release_native_session(2)
+        _release_native_session(3)
+        await asyncio.wait_for(asyncio.gather(bar_task, tick_task), timeout=2)
+        return len(ScriptedAsyncSession.instances)
+
+    assert asyncio.run(run()) == 4
 
 
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:

@@ -1554,15 +1554,28 @@ def test_intraday_bad_datetime_or_tz_rejected_before_factory(
     ],
 )
 def test_intraday_valid_datetime_and_tz_reach_factory(handler: Any, inp: Any) -> None:
+    # WHY (18.1): bars forward datetime strings unchanged; ticks forward
+    # timezone-aware instants resolved in `tz` before session construction.
+    from datetime import datetime
+
     api, _pool = _fake()
     out = asyncio.run(handler(inp, api_factory=lambda: api))
     assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
     assert api.closed is True
     forwarded = api.calls[0][1]
-    if inp.start_datetime is not None:
-        assert forwarded["start_datetime"] == inp.start_datetime
-    if inp.end_datetime is not None:
-        assert forwarded["end_datetime"] == inp.end_datetime
+    if handler is get_intraday_ticks:
+        for name in ("start_datetime", "end_datetime"):
+            raw = getattr(inp, name)
+            if raw is not None:
+                resolved = forwarded[name]
+                assert isinstance(resolved, datetime)
+                assert resolved.tzinfo is not None
+                assert resolved.replace(tzinfo=None) == datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S")
+    else:
+        if inp.start_datetime is not None:
+            assert forwarded["start_datetime"] == inp.start_datetime
+        if inp.end_datetime is not None:
+            assert forwarded["end_datetime"] == inp.end_datetime
     if inp.tz is not None:
         assert forwarded["tz"] == inp.tz
 
@@ -2496,6 +2509,272 @@ def test_fanout_cancelled_worker_never_returns_sibling_rows(
         assert limiter._available == 2
 
     asyncio.run(run())
+
+
+# --- 18.x PR #87 follow-up: tick timestamps, tick adjust, override types -----
+
+
+def _capturing_factory(captured: list[FakeApi]) -> Any:
+    api = FakeApi()
+    captured.append(api)
+    return lambda: api
+
+
+@pytest.mark.parametrize(
+    ("tz_name", "start", "end", "duration", "expected_start_utc", "expected_end_utc"),
+    [
+        (
+            "America/New_York",
+            "2024-01-01T09:00:00",
+            "2024-01-01T10:00:00",
+            None,
+            "2024-01-01T14:00:00+00:00",
+            "2024-01-01T15:00:00+00:00",
+        ),
+        (
+            "Asia/Ho_Chi_Minh",
+            "2024-01-01T09:00:00",
+            "2024-01-01T10:00:00",
+            None,
+            "2024-01-01T02:00:00+00:00",
+            "2024-01-01T03:00:00+00:00",
+        ),
+        (
+            "America/New_York",
+            "2024-01-01T09:00:00",
+            None,
+            3600,
+            "2024-01-01T14:00:00+00:00",
+            "2024-01-01T15:00:00+00:00",
+        ),
+        (
+            "UTC",
+            None,
+            "2024-01-01T10:00:00",
+            1800,
+            "2024-01-01T09:30:00+00:00",
+            "2024-01-01T10:00:00+00:00",
+        ),
+    ],
+)
+def test_tick_explicit_timestamps_resolve_in_requested_tz(
+    tz_name: str,
+    start: Any,
+    end: Any,
+    duration: Any,
+    expected_start_utc: str,
+    expected_end_utc: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (18.1): outgoing tick instants must be the wall-clock times in
+    # `tz`, independent of the server timezone; a missing endpoint is
+    # derived with the effective duration. Asserted on the datetimes the
+    # native tick handler puts on the request (real process_intra path).
+    from datetime import datetime, timezone
+
+    _reset_native_limiter()
+    msg = ScriptedMessage(
+        py_value={"tickData": {"tickData": []}}, payload={"tickData": {"tickData": []}}
+    )
+    events = [
+        ScriptedEvent(
+            blpapi.Event.SESSION_STATUS, [ScriptedMessage(message_type="SessionStarted")]
+        ),
+        ScriptedEvent(
+            blpapi.Event.SERVICE_STATUS,
+            [ScriptedMessage(message_type="ServiceOpened", correlation_value="AAA")],
+        ),
+        ScriptedEvent(blpapi.Event.RESPONSE, [msg]),
+    ]
+    _reset_async_session(monkeypatch, events)
+    api = _real_native_api(monkeypatch)
+    _reset_async_session(monkeypatch, events)
+
+    inp = IntradayTicksInput(
+        tickers=["AAA"],
+        eventTypes=["TRADE"],
+        start_datetime=start,
+        end_datetime=end,
+        duration=duration,
+        tz=tz_name,
+    )
+    out = asyncio.run(get_intraday_ticks(inp, api_factory=lambda: api))
+    assert out == []
+    sent = ScriptedAsyncSession.instances[0].sent_requests
+    assert len(sent) == 1
+    values = sent[0].set_values()
+    assert values["startDateTime"].astimezone(timezone.utc).isoformat() == expected_start_utc
+    assert values["endDateTime"].astimezone(timezone.utc).isoformat() == expected_end_utc
+    assert values["startDateTime"].tzinfo is not None
+    _ = datetime  # keep import surface minimal for linters
+
+
+def test_tick_default_timezone_is_asia_ho_chi_minh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (18.1): with no `tz`, the default zone Asia/Ho_Chi_Minh applies,
+    # so 09:00 local is 02:00 UTC regardless of server timezone.
+    from datetime import timezone
+
+    _reset_native_limiter()
+    msg = ScriptedMessage(
+        py_value={"tickData": {"tickData": []}}, payload={"tickData": {"tickData": []}}
+    )
+    events = [
+        ScriptedEvent(
+            blpapi.Event.SESSION_STATUS, [ScriptedMessage(message_type="SessionStarted")]
+        ),
+        ScriptedEvent(
+            blpapi.Event.SERVICE_STATUS,
+            [ScriptedMessage(message_type="ServiceOpened", correlation_value="AAA")],
+        ),
+        ScriptedEvent(blpapi.Event.RESPONSE, [msg]),
+    ]
+    _reset_async_session(monkeypatch, events)
+    api = _real_native_api(monkeypatch)
+    _reset_async_session(monkeypatch, events)
+    inp = IntradayTicksInput(
+        tickers=["AAA"],
+        eventTypes=["TRADE"],
+        start_datetime="2024-01-01T09:00:00",
+    )
+    asyncio.run(get_intraday_ticks(inp, api_factory=lambda: api))
+    values = ScriptedAsyncSession.instances[0].sent_requests[0].set_values()
+    assert (
+        values["startDateTime"].astimezone(timezone.utc).isoformat() == "2024-01-01T02:00:00+00:00"
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "param"),
+    [
+        ("2024-11-03T01:30:00", None, "start_datetime"),
+        (None, "2024-11-03T01:30:00", "end_datetime"),
+        ("2024-03-10T02:30:00", None, "start_datetime"),
+        (None, "2024-03-10T02:30:00", "end_datetime"),
+    ],
+)
+def test_tick_ambiguous_or_nonexistent_rejected_before_factory(
+    start: Any, end: Any, param: str
+) -> None:
+    # WHY (18.1): an ambiguous/nonexistent wall-clock time has no single
+    # instant; reject naming that parameter before any session exists.
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    inp = IntradayTicksInput(
+        tickers=["AAA"],
+        eventTypes=["TRADE"],
+        start_datetime=start,
+        end_datetime=end,
+        tz="America/New_York",
+    )
+    with pytest.raises(ToolError, match=rf"validation.*{param}"):
+        asyncio.run(get_intraday_ticks(inp, api_factory=factory))
+    assert built == []
+
+
+def test_tick_adjust_rejected_before_factory() -> None:
+    # WHY (18.2): tick `adjust` is unsupported natively; it must fail as a
+    # named validation error naming `adjust`, not be silently ignored.
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    inp = IntradayTicksInput(tickers=["AAA"], eventTypes=["TRADE"], adjust="all")
+    with pytest.raises(ToolError, match=r"validation.*adjust"):
+        asyncio.run(get_intraday_ticks(inp, api_factory=factory))
+    assert built == []
+
+
+def test_bar_adjust_still_forwarded() -> None:
+    # WHY (18.1/18.2): bars keep honoring `adjust`; only ticks reject it.
+    api, _pool = _fake()
+    out = asyncio.run(
+        get_intraday_bars(
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], adjust="all"),
+            api_factory=lambda: api,
+        )
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.calls[0][1]["adjust"] == "all"
+
+
+def test_bar_datetime_strings_forwarded_unchanged() -> None:
+    # WHY (18.1): bar datetime behavior is preserved: MCP forwards the
+    # strings (and tz) exactly as supplied.
+    api, _pool = _fake()
+    out = asyncio.run(
+        get_intraday_bars(
+            IntradayBarsInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                start_datetime="2024-01-01T09:00:00",
+                end_datetime="2024-01-01T10:00:00",
+                tz="America/New_York",
+            ),
+            api_factory=lambda: api,
+        )
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    forwarded = api.calls[0][1]
+    assert forwarded["start_datetime"] == "2024-01-01T09:00:00"
+    assert forwarded["end_datetime"] == "2024-01-01T10:00:00"
+    assert forwarded["tz"] == "America/New_York"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [{"nested": 1}, ["a"], None, float("inf"), float("-inf"), float("nan")],
+)
+def test_reference_override_non_scalar_rejected_before_lease(bad_value: Any) -> None:
+    # WHY (18.3): containers, null, and non-finite numbers are caller
+    # errors; reject naming the key before any pool lease is acquired.
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*Currency"):
+        get_reference_data(
+            pool,
+            ReferenceDataInput(
+                tickers=["AAA"], fields=["PX_LAST"], overrides={"Currency": bad_value}
+            ),
+        )
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [{"nested": 1}, ["a"], None, float("inf"), float("-inf"), float("nan")],
+)
+def test_bulk_override_non_scalar_rejected_before_lease(bad_value: Any) -> None:
+    # WHY (18.3): same scalar rule on the bulk path, before leasing.
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*Currency"):
+        get_bulk_data(
+            pool,
+            BulkDataInput(tickers=["AAA"], fields=["PX_LAST"], overrides={"Currency": bad_value}),
+        )
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
+@pytest.mark.parametrize("good_value", ["USD", True, False, 0, 42, -7, 1.5, -0.25, 0.0])
+def test_reference_override_scalars_still_work(good_value: Any) -> None:
+    # WHY (18.3): supported scalars pass validation unchanged.
+    api, pool = _fake()
+    out = get_reference_data(
+        pool,
+        ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"], overrides={"Currency": good_value}),
+    )
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.calls[0][1]["Currency"] == good_value
 
 
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:

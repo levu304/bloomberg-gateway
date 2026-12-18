@@ -167,3 +167,8 @@ cap live native sessions at two per MCP process (bar and ticks share the
 bound); a native stop that cannot be confirmed quarantines that permit
 until process restart (the call keeps its original result or error) —
 restart the MCP server to recover quarantined intraday capacity.
+Intraday tick timestamps are wall-clock times in `tz` (default
+`Asia/Ho_Chi_Minh`); ambiguous or nonexistent times reject naming the
+timestamp parameter. Tick `adjust` is unsupported and rejects naming
+`adjust` (bars honor it). Reference and bulk override values must be
+strings, booleans, integers, or finite floats.

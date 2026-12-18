@@ -171,8 +171,8 @@ class IntradayTickEventHandler(object):
         self,
         ticker: str,
         eventType: Union[str, list[str]] = "TRADE",
-        start_datetime: Optional[str] = None,
-        end_datetime: Optional[str] = None,
+        start_datetime: Optional[Any] = None,
+        end_datetime: Optional[Any] = None,
         duration: int = 60,
         tz: str = "Asia/Ho_Chi_Minh",
     ) -> None:
@@ -185,7 +185,21 @@ class IntradayTickEventHandler(object):
         self.error: Optional[str] = None
         self._process_time(start_datetime, end_datetime)
 
-    def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
+    def _process_time(self, start: Optional[Any], end: Optional[Any]) -> None:
+        # PRE-RESOLVED (MCP) ENDPOINTS: already aware datetimes from
+        # mcp_tools resolution pass through unchanged. Legacy callers pass
+        # naive server-local strings and keep the pre-existing astimezone
+        # behavior below (Flask /getTick unchanged).
+        resolved_start = start if isinstance(start, datetime) and start.tzinfo is not None else None
+        resolved_end = end if isinstance(end, datetime) and end.tzinfo is not None else None
+
+        def located(value: Optional[Any], resolved: Optional[datetime]) -> datetime:
+            if resolved is not None:
+                return resolved  # type: ignore[return-value]
+            return datetime.strptime(cast(str, value), "%Y-%m-%dT%H:%M:%S").astimezone(
+                timezone(self.tz)
+            )
+
         # if no end_date_time and no start_date_time, set default start_date_time to now - interval
         if start is None and end is None:
             self.end_date_time = datetime.now(tz=timezone(self.tz))
@@ -193,25 +207,17 @@ class IntradayTickEventHandler(object):
         # if no end date time and start_date_time is not None,
         # set default end_date_time to start_date_time + interval
         elif end is None and start is not None:
-            self.start_date_time = datetime.strptime(start, "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
+            self.start_date_time = located(start, resolved_start)
             self.end_date_time = self.start_date_time + timedelta(seconds=self.duration)
         # if no start_date_time and end_date_time is not None,
         # set default start_date_time to end_date_time - interval
         elif start is None and end is not None:
-            self.end_date_time = datetime.strptime(end, "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
+            self.end_date_time = located(end, resolved_end)
             self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
         # if both start_date_time and end_date_time are not None
         else:
-            self.end_date_time = datetime.strptime(cast(str, end), "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
-            self.start_date_time = datetime.strptime(
-                cast(str, start), "%Y-%m-%dT%H:%M:%S"
-            ).astimezone(timezone(self.tz))
+            self.end_date_time = located(end, resolved_end)
+            self.start_date_time = located(start, resolved_start)
 
     def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> None:
         event_type = event.eventType()
@@ -336,8 +342,16 @@ async def process_intra(
     duration = kwargs.pop("duration", 60)
     handler: Union[IntradayTickEventHandler, IntradayBarEventHandler]
     if data_type == "tick":
+        # Forward tz for pre-resolved aware endpoints (MCP). Legacy string
+        # endpoints keep the handler default with the pre-existing
+        # server-local parse, so Flask /getTick behavior is unchanged.
         handler = IntradayTickEventHandler(
-            ticker, eventType, start_datetime, end_datetime, duration
+            ticker,
+            eventType,
+            start_datetime,
+            end_datetime,
+            duration,
+            tz=kwargs.pop("tz", "Asia/Ho_Chi_Minh"),
         )
     else:
         handler = IntradayBarEventHandler(

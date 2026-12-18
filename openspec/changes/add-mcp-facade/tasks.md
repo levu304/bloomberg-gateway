@@ -135,3 +135,9 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 17.1 Add bar and tick regressions for native `responseError`, valid empty responses, and mixed success and ordinary failure. Record native rejection through `handler.error` and verify all-rejected calls return sanitized connection tool errors without data.
 - [x] 17.2 Add a fan-out regression where one worker is cancelled and a sibling returns data. Propagate cancellation before flattening results, and verify cleanup and permit settlement complete without returning sibling data.
 - [x] 17.3 Run targeted native lifecycle, MCP, and Flask intraday regressions on Python 3.10 and 3.11.
+
+## 18. PR #87 OCR Delegate Review Follow-up
+- [x] 18.1 Resolve MCP tick timestamps before session construction and pass the resolved window to the native request. Test outgoing instants for explicit and one-sided windows under different server timezones. Cover the default timezone and ambiguous or nonexistent timestamps. Preserve Flask and bar behavior.
+- [x] 18.2 Reject non-null MCP tick `adjust` with a named validation error. Test that no API or native session is constructed. Update tool and client documentation.
+- [x] 18.3 Validate override types before acquiring a lease. Test reference and bulk calls with rejected containers, null, and non-finite numbers, and verify supported scalar values and Flask query strings still work.
+- [x] 18.4 Run targeted MCP, native intraday, and Flask regressions on Python 3.10 and 3.11.

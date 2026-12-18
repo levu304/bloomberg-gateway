@@ -28,6 +28,11 @@ The MCP server SHALL advertise exactly nine tools: `bloomberg_get_reference_data
 
 Tool parameters SHALL be validated before any Bloomberg request is sent, reusing the gateway's existing bounds: required, capped, blank-free, and length-capped ticker, field, event-type, index, and field-id lists; length-capped free-text parameters (BQL expression, search, override values); allowed override and intraday keys; positive integer interval/duration within the window rules; and parseable historical dates. Validation errors SHALL name the offending parameter.
 
+#### Scenario: Unsupported override value rejected before leasing
+- **WHEN** a reference or bulk tool receives an allowed override key with an object, array, null, or non-finite number as its value
+- **THEN** the tool returns a validation error naming the override key before acquiring a pool lease
+- **AND** strings within the existing length limit, booleans, integers, and finite floats remain valid override value types
+
 #### Scenario: Invalid input rejected without upstream call
 
 - **WHEN** a client calls a tool with an oversized ticker list, unknown override key, or non-positive interval
@@ -53,6 +58,19 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 #### Scenario: Invalid intraday time parameter rejected before session construction
 - **WHEN** an intraday tool receives an unrecognized or blank `tz`, or a supplied `start_datetime` or `end_datetime` that does not parse as `YYYY-MM-DDTHH:MM:SS`
 - **THEN** it returns a validation tool error naming the invalid parameter without constructing a transient session or sending a Bloomberg request, even if only one datetime was supplied
+
+#### Scenario: Explicit MCP tick timestamps use the requested timezone
+- **WHEN** the tick tool receives one or both explicit timestamps
+- **THEN** the native request uses the instants represented by those wall-clock times in `tz`, defaulting to `Asia/Ho_Chi_Minh`, independent of the server timezone
+- **AND** a missing endpoint is derived from the supplied endpoint using the effective duration
+
+#### Scenario: Ambiguous or nonexistent tick timestamp rejected
+- **WHEN** an explicit tick timestamp is ambiguous or nonexistent in the selected timezone
+- **THEN** the tool returns a validation error naming that timestamp parameter before constructing a native session
+
+#### Scenario: Unsupported tick adjustment rejected
+- **WHEN** the tick tool receives a non-null `adjust` value
+- **THEN** the tool returns a validation error naming `adjust` before constructing a native session
 
 #### Scenario: Reversed intraday window rejected before session construction
 - **WHEN** an MCP intraday tool or Flask intraday route receives two valid explicit timestamps and `end_datetime` precedes `start_datetime`

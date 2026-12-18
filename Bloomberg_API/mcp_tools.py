@@ -29,6 +29,7 @@ from overrides import (
     validate_tickers,
 )
 from pydantic import BaseModel, ConfigDict, Field
+from pytz import AmbiguousTimeError, NonExistentTimeError, UnknownTimeZoneError, timezone
 from utils import fmt_dt
 
 ResponseFormat = Literal["json", "markdown"]
@@ -536,6 +537,8 @@ async def _intraday(
     api_factory: Optional[Callable[[], Any]],
     response_format: ResponseFormat,
     config: Optional[Mapping[str, Any]] = None,
+    *,
+    is_tick: bool = False,
 ) -> ToolOutput:
     try:
         validate_tickers(tickers)
@@ -546,6 +549,17 @@ async def _intraday(
             params["interval"] = parse_int_param(params["interval"], "interval")
         if "duration" in params:
             params["duration"] = parse_int_param(params["duration"], "duration")
+        # PR #87 (18.2): `adjust` is recognizable on the tick boundary so it
+        # fails with a named validation error instead of being silently
+        # ignored by the native tick request. Bars keep honoring `adjust`.
+        if is_tick and "adjust" in params:
+            raise ValueError("adjust: unsupported for intraday ticks")
+        # PR #87 (18.1): resolve explicit tick wall-clock times in the
+        # requested (or default) timezone before any session construction,
+        # so outgoing instants do not depend on the server timezone. Bars
+        # keep their existing string/datetime behavior untouched.
+        if is_tick and ("start_datetime" in params or "end_datetime" in params):
+            _resolve_tick_window(params)
     except ValueError as e:
         raise ToolError(f"validation error: {e}") from e
     except Exception:
@@ -580,6 +594,47 @@ async def _intraday(
 
 def _present(params: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in params.items() if value is not None}
+
+
+def _tick_zone(tz_value: Any) -> Any:
+    """Requested tick timezone (default Asia/Ho_Chi_Minh) for resolution.
+
+    ``validate_intraday_window`` already rejected blank/unknown names, so
+    only a resolvable name reaches here. Resolution uses pytz (the
+    intraday handlers' timezone library) rather than the system tz
+    database, whose availability for IANA names is host-dependent.
+    """
+    return timezone(str(tz_value).strip()) if tz_value is not None else timezone("Asia/Ho_Chi_Minh")
+
+
+def _resolve_tick_window(params: dict[str, Any]) -> None:
+    """Resolve supplied tick endpoints to aware instants in ``params``.
+
+    Each supplied ``start_datetime``/``end_datetime`` string is parsed as
+    ``YYYY-MM-DDTHH:MM:SS`` and localized in the requested timezone
+    (default ``Asia/Ho_Chi_Minh``). Ambiguous or nonexistent wall-clock
+    times raise ``ValueError`` naming that parameter. A missing endpoint
+    stays missing: the native handler derives it with the effective
+    ``duration`` (parsed just before this runs), preserving one-sided
+    rules. ``tz`` is kept in ``params`` so the native tick handler
+    receives the same zone.
+    """
+    from datetime import datetime
+
+    zone = _tick_zone(params.get("tz"))
+    for name in ("start_datetime", "end_datetime"):
+        if name not in params:
+            continue
+        raw = params[name]
+        naive = datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%S")
+        try:
+            # is_dst=None raises for ambiguous/nonexistent local times;
+            # is_dst=False would silently pick an offset for both.
+            params[name] = zone.localize(naive, is_dst=None)
+        except (AmbiguousTimeError, NonExistentTimeError) as e:
+            raise ValueError(f"{name}: ambiguous or nonexistent time {raw!r} in timezone") from e
+        except UnknownTimeZoneError as e:
+            raise ValueError(f"tz: unknown timezone {params.get('tz')!r}") from e
 
 
 async def get_intraday_bars(
@@ -640,4 +695,5 @@ async def get_intraday_ticks(
         api_factory,
         inp.response_format,
         config,
+        is_tick=True,
     )

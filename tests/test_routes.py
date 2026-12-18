@@ -222,6 +222,17 @@ def test_get_field_overlength_override_value_rejected_before_upstream(
     assert CountingApiBB.calls == []
 
 
+def test_get_field_string_override_values_still_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (18.3): Flask query values are always strings; the shared scalar
+    # rule must not reject them -- string overrides keep working.
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getField?tickers=ACB&fields=PX_LAST&Currency=USD")
+    assert response.status_code == 200
+    assert CountingApiBB.calls == ["get_field_data"]
+
+
 def test_get_bql_overlength_expression_rejected_before_upstream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

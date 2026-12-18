@@ -297,7 +297,8 @@ def _register_intraday_tools(server: FastMCP) -> None:
         adjust: Optional[str] = None,
         response_format: ResponseFormat = "json",
     ) -> ToolOutput:
-        """Intraday ticks for `tickers` and `eventTypes` (TRADE, BID, ASK, ...)."""
+        """Intraday ticks for `tickers` and `eventTypes` (TRADE, BID, ASK, ...).
+        `adjust` is unsupported here and rejects naming `adjust`."""
         inp = _build_model(
             lambda: IntradayTicksInput(
                 tickers=tickers,

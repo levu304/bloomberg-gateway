@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
@@ -197,10 +198,24 @@ def validate_text_param(value: Any, name: str) -> None:
 
 
 def validate_override_values(overrides: Mapping[str, Any]) -> None:
-    """Raise ValueError naming the override key when a string value is over-length."""
+    """Raise ValueError naming the override key for unsupported value types.
+
+    Allowed scalars: strings (within the length cap), booleans, integers,
+    and finite floats. Containers and null reject instead of being coerced
+    downstream, which would hide caller errors. Flask query values are
+    always strings, so they keep their current behavior.
+    """
     for key, value in overrides.items():
-        if isinstance(value, str) and len(value) > MAX_OVERRIDE_VALUE_CHARS:
-            raise ValueError(f"{key}: at most {MAX_OVERRIDE_VALUE_CHARS} characters allowed")
+        if isinstance(value, str):
+            if len(value) > MAX_OVERRIDE_VALUE_CHARS:
+                raise ValueError(f"{key}: at most {MAX_OVERRIDE_VALUE_CHARS} characters allowed")
+        elif isinstance(value, bool) or isinstance(value, int):
+            continue
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"{key}: must be a finite number, got {value!r}")
+        else:
+            raise ValueError(f"{key}: unsupported override value type {type(value).__name__}")
 
 
 def parse_int_param(value: Any, name: str) -> int:

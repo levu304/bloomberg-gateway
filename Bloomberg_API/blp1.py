@@ -368,7 +368,7 @@ class BloombergApi(object):
             field_ids = [field_ids]
 
         if not self._open_service("//blp/apiflds"):
-            return "Failed to open //blp/apiflds"
+            raise ConnectionError("Failed to open //blp/apiflds")
 
         rows: list[dict[str, Any]] = []
 

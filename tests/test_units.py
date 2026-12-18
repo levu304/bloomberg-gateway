@@ -218,10 +218,28 @@ def test_validate_intraday_window_range_bound() -> None:
         overrides.validate_intraday_window(
             {"start_datetime": "2024-01-01T00:00:00", "end_datetime": "2024-03-01T00:00:00"}
         )
-    # Unparseable bounds: range check skipped, downstream handling unchanged.
-    overrides.validate_intraday_window(
-        {"start_datetime": "soon", "end_datetime": "2024-03-01T00:00:00"}
-    )
+    # Round 6 (12.3): each supplied bound must parse, even one-sided; the
+    # offending parameter is named.
+    with pytest.raises(ValueError, match="start_datetime"):
+        overrides.validate_intraday_window(
+            {"start_datetime": "soon", "end_datetime": "2024-03-01T00:00:00"}
+        )
+    with pytest.raises(ValueError, match="end_datetime"):
+        overrides.validate_intraday_window({"end_datetime": "2024-01-01 00:00:00"})
+    # Valid one-sided windows pass.
+    overrides.validate_intraday_window({"start_datetime": "2024-01-01T00:00:00"})
+    overrides.validate_intraday_window({"end_datetime": "2024-01-31T00:00:00"})
+
+
+def test_validate_intraday_window_tz_must_resolve() -> None:
+    # WHY: downstream tz resolution raises UnknownTimeZoneError; reject blank
+    # and unknown names as validation naming tz before any session (12.3).
+    overrides.validate_intraday_window({"tz": "Asia/Ho_Chi_Minh"})
+    overrides.validate_intraday_window({"tz": "UTC"})
+    overrides.validate_intraday_window({})
+    for bad in ("", "   ", "Bogus/Zone", None):
+        with pytest.raises(ValueError, match="tz"):
+            overrides.validate_intraday_window({"tz": bad})
 
 
 def test_resolve_env_defaults_to_development_unless_production() -> None:

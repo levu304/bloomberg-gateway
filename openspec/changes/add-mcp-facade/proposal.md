@@ -12,14 +12,15 @@ LLM clients speak MCP, not this gateway's Flask GET routes, so Bloomberg data is
 - Tool inputs validated with the existing `overrides.py` validators plus typed tool parameters; invalid input fails before any Bloomberg request is sent.
 - Tool results returned as structured JSON by default, with opt-in markdown formatting and an explicit, visible truncation cap. Errors returned as structured tool errors, not the Flask routes' `jsonify(str)` bodies.
 - All outstanding review findings are in scope: field-search service-open failures surface as connection/upstream tool errors instead of empty success; one shared index-member failure guard serves every by-index `ApiBB` operation; intraday execution is bounded and cleanup cannot mask results; markdown headers are escaped and truncation counts are accurate; 401 responses carry `WWW-Authenticate: Bearer`; non-loopback plaintext Bearer deployment gets a startup warning plus TLS-terminating-proxy guidance. Round 5 (PR #81): the intraday session bound covers a single call's ticker × event-type fan-out; the truncation notice is never cut and markdown columns come only from displayed rows; unexpected exceptions classify as generic connection/upstream tool errors; duplicate `Authorization` headers are rejected; loopback host classification normalizes case and bracketed IPv6; string length caps guard list elements and free-text parameters.
-- New runtime settings documented in `Bloomberg_API/.env.example`: MCP transport/host/port and API key. Existing `ENV` resolution and session-pool defaults unchanged.
+- PR #82 review follow-up: make bracketed IPv6 loopback binds work end to end, reject malformed MCP intraday time inputs before session construction, and raise a connection error on field-info service-open failure.
+- Runtime settings documented in `Bloomberg_API/.env.example`: MCP host, port, API key, and markdown caps. No transport selector. Existing `ENV` resolution and session-pool defaults unchanged.
 - Explicitly deferred (raises a follow-up change, not a silent omission): tier-2 upstream tools needing new `ApiBB` handlers or services (`//blp/tasvc` technical analysis, `//blp/instruments` security search, BEQS screening/dynamic screening, estimates/ownership/supply-chain detail, economic/earnings calendars), response caching, and circuit breaker.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `mcp-server`: MCP tool surface over the existing Bloomberg data layer — tool inventory and parameter contracts, reuse of pooled sessions and input validation, transport selection and HTTP authentication, structured JSON/markdown output with visible truncation, and structured tool-error semantics.
+- `mcp-server`: MCP tool surface over the existing Bloomberg data layer — tool inventory and parameter contracts, reuse of pooled sessions and input validation, streamable HTTP and authentication, structured JSON/markdown output with visible truncation, and structured tool-error semantics.
 
 ### Modified Capabilities
 

@@ -169,6 +169,22 @@ def test_field_info_empty_ids_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
         api.field_info([])
 
 
+def test_field_info_service_open_failure_raises_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY: a service-open failure must classify as a connection failure at
+    # both boundaries, never as an empty/partial success with no data.
+    session = ScriptedSession([], open_service_result=False)
+    api = _make_apibb(monkeypatch, session)
+
+    with pytest.raises(ConnectionError, match="Failed to open //blp/apiflds"):
+        api.field_info(["PX_LAST"])
+
+    pool = FakePool(api)  # type: ignore[arg-type]
+    with pytest.raises(ToolError, match=r"connection.*Failed to open //blp/apiflds"):
+        get_field_info(pool, FieldInfoInput(field_ids=["PX_LAST"]))
+
+
 def test_field_info_malformed_request_construction_raises_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1229,6 +1245,212 @@ def test_http_launch_handshake_lists_tier1_tools() -> None:
 
     async def handshake() -> list[str]:
         url = f"http://127.0.0.1:{port}/mcp"
+        last_error: Exception = RuntimeError("server never became ready")
+        for _ in range(50):
+            if proc.poll() is not None:
+                raise RuntimeError(f"mcp_server exited early with code {proc.returncode}")
+            try:
+                async with streamable_http_client(url) as (read, write, _session_id):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        return [t.name for t in tools.tools]
+            except Exception as e:  # server not listening yet
+                last_error = e
+                await asyncio.sleep(0.2)
+        raise last_error
+
+    try:
+        assert set(asyncio.run(handshake())) == TIER1_TOOLS
+    finally:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=10)
+
+
+# --- 12.x review round 6: host bind, field-info, intraday time validation ----
+
+
+def test_resolve_host_normalizes_bracketed_ipv6_for_bind() -> None:
+    # WHY: "[::1]" is not a bindable host; the listener must receive "::1"
+    # while Host/Origin allowlists keep the bracketed form (12.1).
+    assert resolve_host({"MCP_HOST": "[::1]"}) == "::1"
+    assert resolve_host({"MCP_HOST": " [LOCALHOST] "}) == "localhost"
+    assert resolve_host({"MCP_HOST": "LOCALHOST"}) == "localhost"
+    assert resolve_host({"MCP_HOST": " ::1 "}) == "::1"
+    assert resolve_host({"MCP_HOST": "127.0.0.1"}) == "127.0.0.1"
+    assert resolve_host({"MCP_HOST": "0.0.0.0"}) == "0.0.0.0"
+    assert resolve_host({}) == "127.0.0.1"
+
+
+@pytest.mark.parametrize(
+    ("handler", "inp", "param"),
+    [
+        (
+            get_intraday_bars,
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], start_datetime="soon"),
+            "start_datetime",
+        ),
+        (
+            get_intraday_bars,
+            IntradayBarsInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                end_datetime="2024-01-01 00:00:00",
+            ),
+            "end_datetime",
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(
+                tickers=["AAA"], eventTypes=["TRADE"], start_datetime="2024-13-01T00:00:00"
+            ),
+            "start_datetime",
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(tickers=["AAA"], eventTypes=["TRADE"], end_datetime=""),
+            "end_datetime",
+        ),
+        (
+            get_intraday_bars,
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], tz=""),
+            "tz",
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(tickers=["AAA"], eventTypes=["TRADE"], tz="   "),
+            "tz",
+        ),
+        (
+            get_intraday_bars,
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"], tz="Bogus/Zone"),
+            "tz",
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(tickers=["AAA"], eventTypes=["TRADE"], tz="Bogus/Zone"),
+            "tz",
+        ),
+    ],
+)
+def test_intraday_bad_datetime_or_tz_rejected_before_factory(
+    handler: Any, inp: Any, param: str
+) -> None:
+    # WHY: malformed time input must fail as validation before a slot or
+    # session exists; downstream would otherwise misclassify it (12.3).
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    with pytest.raises(ToolError, match=rf"validation.*{param}"):
+        asyncio.run(handler(inp, api_factory=factory))
+    assert built == []
+
+
+@pytest.mark.parametrize(
+    ("handler", "inp"),
+    [
+        (
+            get_intraday_bars,
+            IntradayBarsInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                start_datetime="2024-01-01T00:00:00",
+                end_datetime="2024-01-02T00:00:00",
+                tz="Asia/Ho_Chi_Minh",
+            ),
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                start_datetime="2024-01-01T00:00:00",
+                tz="UTC",
+            ),
+        ),
+        (
+            get_intraday_bars,
+            IntradayBarsInput(
+                tickers=["AAA"], eventTypes=["TRADE"], end_datetime="2024-01-02T00:00:00"
+            ),
+        ),
+    ],
+)
+def test_intraday_valid_datetime_and_tz_reach_factory(handler: Any, inp: Any) -> None:
+    api, _pool = _fake()
+    out = asyncio.run(handler(inp, api_factory=lambda: api))
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.closed is True
+    forwarded = api.calls[0][1]
+    if inp.start_datetime is not None:
+        assert forwarded["start_datetime"] == inp.start_datetime
+    if inp.end_datetime is not None:
+        assert forwarded["end_datetime"] == inp.end_datetime
+    if inp.tz is not None:
+        assert forwarded["tz"] == inp.tz
+
+
+def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:
+    api, pool = _fake()
+    app = build_http_app(build_server(pool, host="[::1]"), "")
+    headers = {"Accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://[::1]:8080", raise_server_exceptions=False) as client:
+        allowed = client.post("/mcp", json=_mcp_init_payload(), headers=headers)
+        assert allowed.status_code == 200
+        foreign_host = client.post(
+            "/mcp",
+            json=_mcp_init_payload(),
+            headers={**headers, "Host": "evil.example:8080"},
+        )
+        assert foreign_host.status_code == 421
+        foreign_origin = client.post(
+            "/mcp",
+            json=_mcp_init_payload(),
+            headers={**headers, "Origin": "https://evil.example"},
+        )
+        assert foreign_origin.status_code == 403
+        assert api.calls == []
+
+
+def test_http_launch_bracketed_ipv6_handshake_and_foreign_rejected() -> None:
+    import socket
+    import subprocess
+
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        probe.bind(("::1", 0))
+        port = probe.getsockname()[1]
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable on this host")
+    finally:
+        probe.close()
+
+    root = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "ENV": "test", "MCP_HOST": "[::1]", "MCP_PORT": str(port)}
+    env.pop("MCP_API_KEY", None)
+    env.pop("MCP_TRANSPORT", None)
+    proc = subprocess.Popen(
+        [sys.executable, "mcp_server.py"],
+        cwd=str(root / "Bloomberg_API"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def handshake() -> list[str]:
+        url = f"http://[::1]:{port}/mcp"
         last_error: Exception = RuntimeError("server never became ready")
         for _ in range(50):
             if proc.poll() is not None:

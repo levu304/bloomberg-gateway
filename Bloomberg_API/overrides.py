@@ -2,6 +2,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
+from pytz import UnknownTimeZoneError, timezone
+
 PRSV_COLS: list[str] = [
     "raw",
     "has_date",
@@ -209,10 +211,17 @@ def parse_int_param(value: Any, name: str) -> int:
         raise ValueError(f"{name}: must be an integer, got {value!r}") from None
 
 
-def validate_intraday_window(params: Mapping[str, Any]) -> None:
-    """Validate interval/duration integers and the 30-day datetime range.
+INTRADAY_DATETIME_FMT = "%Y-%m-%dT%H:%M:%S"
 
-    The range check is skipped when either datetime is unparseable.
+
+def validate_intraday_window(params: Mapping[str, Any]) -> None:
+    """Validate interval/duration, each supplied datetime, ``tz``, and range.
+
+    Each supplied ``start_datetime``/``end_datetime`` must parse as
+    ``YYYY-MM-DDTHH:MM:SS`` (one-sided windows included); a supplied ``tz``
+    must be a non-blank pytz-resolvable name — the same rules the intraday
+    handlers apply downstream. The 30-day range check runs only when both
+    datetimes parse.
     """
     if "interval" in params:
         interval = parse_int_param(params["interval"], "interval")
@@ -226,14 +235,26 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
             raise ValueError(f"duration: at most {MAX_DURATION_SECONDS} allowed, got {duration}")
         if duration < 1:
             raise ValueError(f"duration: at least 1 allowed, got {duration}")
-    if "start_datetime" in params and "end_datetime" in params:
-        fmt = "%Y-%m-%dT%H:%M:%S"
+    parsed: dict[str, datetime] = {}
+    for name in ("start_datetime", "end_datetime"):
+        if name not in params:
+            continue
+        value = params[name]
         try:
-            start = datetime.strptime(str(params["start_datetime"]), fmt)
-            end = datetime.strptime(str(params["end_datetime"]), fmt)
+            parsed[name] = datetime.strptime(str(value), INTRADAY_DATETIME_FMT)
         except ValueError:
-            return
-        if end - start > timedelta(days=MAX_RANGE_DAYS):
+            raise ValueError(f"{name}: must match YYYY-MM-DDTHH:MM:SS, got {value!r}") from None
+    if "tz" in params:
+        tz_value = params["tz"]
+        tz_text = str(tz_value).strip() if tz_value is not None else ""
+        if not tz_text:
+            raise ValueError(f"tz: must be a non-blank timezone name, got {tz_value!r}")
+        try:
+            timezone(tz_text)
+        except UnknownTimeZoneError:
+            raise ValueError(f"tz: unknown timezone {tz_value!r}") from None
+    if "start_datetime" in parsed and "end_datetime" in parsed:
+        if parsed["end_datetime"] - parsed["start_datetime"] > timedelta(days=MAX_RANGE_DAYS):
             raise ValueError(f"start_datetime/end_datetime range exceeds {MAX_RANGE_DAYS} days")
 
 

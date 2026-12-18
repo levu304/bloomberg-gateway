@@ -92,6 +92,8 @@ Round 5: shared validators add string length caps on list elements and free-text
 
 Alternative: validators only, untyped parameters (rejected: poor MCP tool schemas hurt LLM callers, which is the point of the facade).
 
+Round 6: validate each supplied intraday datetime against `YYYY-MM-DDTHH:MM:SS` and resolve each supplied `tz` using the same timezone rules as its handler before acquiring an intraday slot or constructing `ApiBB`. Name the failing parameter in the validation error. Validate each endpoint independently, including one-sided windows. Preserve existing window limits and Flask behavior; catching parse errors after session construction would misclassify client input.
+
 ### D4. JSON default, capped markdown opt-in
 
 Default `response_format="json"`: rows passed through unchanged (list-of-dicts; `DataFrame` results converted to records). Opt-in `"markdown"`: table built from row keys, capped by `MCP_MAX_ROWS` (default 100) and `MCP_MAX_CHARS` (default 20000), env-overridable with fallback to defaults; over-cap output carries a visible truncation notice with the total row count. Formatting always happens after lease release. Caps resolve from the merged runtime configuration the server entrypoint already builds (dotenv file plus environment), passed into the handlers — not from the process environment alone — so `MCP_MAX_ROWS`/`MCP_MAX_CHARS` set in `.env.development` take effect like every other MCP setting. Post-review markdown fixes: header names escape pipes/newlines exactly like cell values, and character-cap truncation only includes rows that fit, so the truncation notice count equals the rows actually present. Round 4: the character budget is a hard bound on final output — header and truncation-notice length are reserved inside `MCP_MAX_CHARS`, so returned markdown never exceeds the configured cap.
@@ -120,6 +122,8 @@ Round 5: duplicate `Authorization` headers are rejected as unauthenticated (ambi
 
 Alternative: rely on network isolation only (rejected: the gateway's Flask side is LAN-trusted by deployment convention, but MCP HTTP is a new, agent-facing surface; upstream's own middleware sets the precedent).
 
+Round 6: normalize the configured host before binding, so `[::1]` reaches the listener as `::1`. Keep brackets in IPv6 HTTP Host and Origin allowlist entries. Classification-only normalization leaves the listener with an invalid bind host.
+
 ### D8. Error classification at the tool boundary
 
 `ValueError` from validators/`ApiBB` guards → validation tool error naming the parameter. `ConnectionError` (pool exhausted, session failure) → connection tool error. Known `ApiBB` failure-string returns (`"Failed to open //blp/..."`) → upstream tool error, never data. Tool errors are MCP tool results with `isError`/error content, not exceptions escaping the handler and not Flask-style 200 bodies. Where a called `ApiBB` operation maps over another operation's result (index-member lookup maps over bulk-data rows), a failure string from the inner call is converted to `ConnectionError` at that boundary (`getIndexMembers`), so universe upstream failures classify instead of escaping as unclassified type errors. Round 4: the same helper also validates member row shape — rows missing the member-ticker value, null member values, and empty membership results raise `ConnectionError` at that boundary instead of escaping as `KeyError`/`TypeError` or returning empty successes; Flask by-index routes already map `ConnectionError`, so their outcomes change only from unclassified failures to classified failure strings. The same guard now lives in one shared index-member helper used by all four `INDX_MEMBERS` operations (`getIndexMembers` plus the three by-index readers), preserving each caller's downstream calls. `BloombergApi.field_search` raises `ConnectionError("Failed to open //blp/apiflds")` when `_open_service` fails instead of returning an empty list; the Flask `/getFieldSearch` route already maps `ConnectionError` to `jsonify(str(c))`, so only the outcome changes (classified failure instead of empty success).
@@ -127,6 +131,8 @@ Alternative: rely on network isolation only (rejected: the gateway's Flask side 
 Round 5: a catch-all at the tool boundary converts remaining unexpected exceptions into a generic connection/upstream tool error and logs the traceback server-side, never returning internal detail or leaving the SDK's generic error wrapper; `field_info` request construction moves inside its guarded `try` so malformed request elements classify as `ConnectionError`.
 
 Alternative: surface raw exceptions (rejected: leaks stack/internal detail to clients, inconsistent shapes).
+
+Round 6: `field_info` raises `ConnectionError` on service-open failure, matching `field_search`. Keep legacy failure-string handling for other operations. Clients still receive a classified tool error with no data.
 
 ### D9. `field_info` is the only new `ApiBB` operation
 

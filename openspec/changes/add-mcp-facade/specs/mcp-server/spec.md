@@ -50,6 +50,10 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 - **WHEN** a client calls a tool with an over-length list element, an over-length BQL `expression` or field-search `search`, or an over-length override value
 - **THEN** the call fails with a validation tool error naming the offending parameter, no pool lease is acquired, and no Bloomberg request is sent
 
+#### Scenario: Invalid intraday time parameter rejected before session construction
+- **WHEN** an intraday tool receives an unrecognized or blank `tz`, or a supplied `start_datetime` or `end_datetime` that does not parse as `YYYY-MM-DDTHH:MM:SS`
+- **THEN** it returns a validation tool error naming the invalid parameter without constructing a transient session or sending a Bloomberg request, even if only one datetime was supplied
+
 #### Scenario: Valid input proceeds
 
 - **WHEN** a client calls a tool with parameters within all bounds
@@ -146,6 +150,10 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 - **WHEN** `bloomberg_search_fields` cannot open the `//blp/apiflds` service
 - **THEN** the tool error identifies a connection/upstream failure and contains no data rows, instead of an empty successful result
 
+#### Scenario: Field-info service-open failure
+- **WHEN** `bloomberg_get_field_info` cannot open `//blp/apiflds`
+- **THEN** the underlying field-info operation raises `ConnectionError` and the tool returns a connection error with no data rows
+
 #### Scenario: Unexpected exception classified
 - **WHEN** a handler or called operation raises an exception other than a validation or connection error
 - **THEN** the tool returns a connection/upstream tool error with a generic message and no data rows, and the traceback is logged server-side
@@ -223,6 +231,11 @@ The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and
 #### Scenario: Loopback host variants protected
 - **WHEN** `MCP_HOST` is a loopback variant such as `LOCALHOST` or `[::1]`
 - **THEN** it is treated as loopback for the API-key startup rule and receives DNS-rebinding protection matching the bind host
+
+#### Scenario: Bracketed IPv6 starts with loopback protection
+- **GIVEN** IPv6 loopback is available
+- **WHEN** the server starts with `MCP_HOST=[::1]` and no API key
+- **THEN** it listens on `::1`, accepts an MCP handshake with matching bracketed IPv6 Host and Origin values, and rejects foreign Host or Origin values before tool execution
 
 #### Scenario: Loopback without key allowed
 

@@ -48,7 +48,7 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 def resolve_host(cfg: Mapping[str, Any]) -> str:
     raw = str(cfg.get("MCP_HOST") or "").strip()
-    return raw or DEFAULT_HOST
+    return _normalize_host(raw) or DEFAULT_HOST
 
 
 def resolve_port(cfg: Mapping[str, Any]) -> int:

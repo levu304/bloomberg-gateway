@@ -106,7 +106,7 @@ strict = true
 python_version = "3.10"
 # Retained for sibling bare imports only.
 # Vendored blpapi stubs are deleted; blpapi types come from the installed package.
-mypy_path = "Bloomberg_API"
+mypy_path = "Bloomberg_API:tests"
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]

@@ -2,7 +2,8 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any, NoReturn, Optional, Union, cast
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, NoReturn, Optional, Protocol, Union, cast
 
 import blpapi
 import pandas as pd
@@ -20,6 +21,39 @@ if utils.resolve_env(config) == "production":
     blpHost = "host.docker.internal"
 
 logger = logging.getLogger(__name__)
+
+
+class NativeSessionLimiter(Protocol):
+    """Admission surface ``get_intraday_data`` needs from a session limiter.
+
+    ``asyncio.Semaphore`` satisfies the acquire/release side; the shared
+    MCP limiter (``mcp_tools.NativeSessionLimiter``) additionally
+    quarantines unconfirmed-stop permits via ``quarantine``.
+    """
+
+    async def acquire(self) -> Any:
+        """Wait for one permit."""
+        ...
+
+    def release(self) -> Any:
+        """Return one permit to circulation."""
+        ...
+
+
+def _settle_permit(limiter: NativeSessionLimiter, stop_confirmed: Optional[bool]) -> None:
+    """Settle one acquired permit once from its recorded cleanup outcome.
+
+    Only an explicit ``False`` (unconfirmed stop) quarantines; ``True``
+    and ``None`` (no native session ran, e.g. admission-time failure
+    inside the callee) release. Limiters without ``quarantine`` (plain
+    per-call semaphores) always release, preserving Flask policy.
+    """
+    if stop_confirmed is False:
+        quarantine = getattr(limiter, "quarantine", None)
+        if callable(quarantine):
+            quarantine()
+            return
+    limiter.release()
 
 
 class BloombergApi(object):
@@ -349,6 +383,99 @@ class BloombergApi(object):
             except BaseException:
                 self._mark_invalidated()
                 raise
+        else:
+            raise ConnectionError("Failed to open //blp/apiflds")
+        return rows
+
+    def field_info(self, field_ids: Union[str, list[str]]) -> Union[list[dict[str, Any]], str]:
+        """Field documentation for field ids/mnemonics via ``//blp/apiflds``.
+
+        Request element names verified against ``blpapi==3.26.11.1`` schema
+        docs (see add-mcp-facade notes): repeated ``id`` appends plus
+        ``returnFieldDocumentation=True``. Bounded consumption; a
+        REQUEST_FAILURE returns rows collected so far (mirrors
+        ``field_search``), a stall aborts via ``ConnectionError``.
+        """
+        if not field_ids:
+            raise ValueError("Please provide field ids!")
+        if isinstance(field_ids, str):
+            field_ids = [field_ids]
+
+        if not self._open_service("//blp/apiflds"):
+            raise ConnectionError("Failed to open //blp/apiflds")
+
+        rows: list[dict[str, Any]] = []
+
+        def _consume_field_info_event(ev: Any) -> int:
+            parsed = 0
+            for msg in ev:
+                if not msg.hasElement(blpapi.Name("fieldData")):
+                    continue
+                for field in msg.getElement(blpapi.Name("fieldData")):
+                    fid = (
+                        field.getElementAsString(blpapi.Name("id"))
+                        if field.hasElement(blpapi.Name("id"))
+                        else None
+                    )
+                    if field.hasElement(blpapi.Name("fieldInfo")):
+                        info = field.getElement(blpapi.Name("fieldInfo"))
+
+                        def _text(name: str) -> Optional[str]:
+                            return (
+                                info.getElementAsString(blpapi.Name(name))
+                                if info.hasElement(blpapi.Name(name))
+                                else None
+                            )
+
+                        category_name = blpapi.Name("categoryName")
+                        categories = (
+                            [c.getValueAsString() for c in info.getElement(category_name)]
+                            if info.hasElement(category_name)
+                            else []
+                        )
+                        rows.append(
+                            {
+                                "fieldId": fid,
+                                "mnemonic": _text("mnemonic"),
+                                "description": _text("description"),
+                                "datatype": _text("datatype"),
+                                "documentation": _text("documentation"),
+                                "categoryName": categories,
+                                "ftype": _text("ftype"),
+                            }
+                        )
+                    else:
+                        error_msg = (
+                            field.getElement(blpapi.Name("fieldError")).getElementAsString(
+                                blpapi.Name("message")
+                            )
+                            if field.hasElement(blpapi.Name("fieldError"))
+                            else None
+                        )
+                        rows.append({"fieldId": fid, "errorMsg": error_msg})
+                    parsed += 1
+            return parsed
+
+        try:
+            svc = self.session.getService("//blp/apiflds")
+            request = svc.createRequest("FieldInfoRequest")
+            for field_id in field_ids:
+                request.append(blpapi.Name("id"), field_id)
+            request.set(blpapi.Name("returnFieldDocumentation"), True)
+            self.session.sendRequest(request)
+            self._consume_bounded_events(_consume_field_info_event, "Field info request")
+        except ConnectionError as e:
+            # _consume_bounded_events already invalidated+stopped the session.
+            if "REQUEST_FAILURE" in str(e):
+                return rows
+            raise
+        except Exception as e:
+            self._mark_invalidated()
+            logger.exception("Error while getting field info")
+            raise ConnectionError("Failed to retrieve field info from Bloomberg") from e
+        except BaseException:
+            self._mark_invalidated()
+            raise
         return rows
 
     def get_field_data(
@@ -626,6 +753,8 @@ class BloombergApi(object):
         data_type: str,
         tickers: Any,
         eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -653,25 +782,74 @@ class BloombergApi(object):
             tickers = [tickers]
         if isinstance(eventTypes, str):
             eventTypes = [eventTypes]
+        # Bound live native sessions. An injected limiter is shared across
+        # calls (the MCP server passes one two-permit limiter); without one
+        # each call keeps its own two-permit bound (Flask routes, script.py).
+        limiter = session_limiter if session_limiter is not None else asyncio.Semaphore(2)
+
+        async def _bounded(ticker: str, event_type: Union[str, list[str]]) -> list[dict[str, Any]]:
+            # Awaited acquire (not `async with`) so the explicit cleanup
+            # outcome can decide the permit exactly once: release on
+            # confirmed stop, quarantine on unconfirmed stop.
+            # process_intra stops the native session before returning or
+            # raising, and records confirmation in this worker-owned dict
+            # before any outcome escapes, so settlement never depends on
+            # exception attributes surviving cancellation (Python 3.10
+            # drops them across task boundaries). Plain semaphores (the
+            # per-call Flask bound) have no quarantine hook and always
+            # release. Admission failure (all permits quarantined) raises
+            # ConnectionError before any session is created; cancellation
+            # while queued spends no permit.
+            await limiter.acquire()
+            stop_outcome: dict[str, bool] = {}
+            prices: list[dict[str, Any]]
+            # Only forward a real executor: an explicit ``None`` would
+            # leak into ``**kwargs`` for callers (Flask, tests) that
+            # forward the intraday kwargs verbatim.
+            stop_kwargs: dict[str, Any] = (
+                {} if stop_executor is None else {"stop_executor": stop_executor}
+            )
+            try:
+                prices, stop_confirmed = await process_intra(
+                    self.sessionOptions,
+                    data_type,
+                    ticker,
+                    event_type,
+                    stop_outcome=stop_outcome,
+                    **stop_kwargs,
+                    **kwargs,
+                )
+            except BaseException:
+                _settle_permit(limiter, stop_outcome.get("stop_confirmed"))
+                raise
+            _settle_permit(limiter, stop_outcome.get("stop_confirmed", stop_confirmed))
+            return prices
+
         if data_type == "tick":
-            tasks = [
-                process_intra(self.sessionOptions, data_type, ticker, eventTypes, **kwargs)
-                for ticker in tickers
-            ]
+            tasks = [_bounded(ticker, eventTypes) for ticker in tickers]
         else:
-            tasks = [
-                process_intra(self.sessionOptions, data_type, ticker, eventType, **kwargs)
-                for ticker in tickers
-                for eventType in eventTypes
-            ]
+            tasks = [_bounded(ticker, eventType) for ticker in tickers for eventType in eventTypes]
         prices = await asyncio.gather(*tasks, return_exceptions=True)
+        # PR #86 (17.2): a cancelled worker propagates before flattening.
+        # Cancellation is not an ordinary upstream failure: never return
+        # sibling rows. Cleanup and permit settlement already ran inside
+        # each _bounded worker (worker-owned stop_outcome) before gather
+        # settled, so raising here loses no settlement.
+        for result in prices:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
         # Log and filter out exceptions, keep successful lists
         safe_results: list[Any] = []
+        first_failure: Optional[Exception] = None
         for result in prices:
             if isinstance(result, Exception):
+                if first_failure is None:
+                    first_failure = result
                 logger.exception("Error during intraday data fetch (async)", exc_info=result)
                 continue
             safe_results.append(result)
+        if prices and not safe_results and first_failure is not None:
+            raise ConnectionError(str(first_failure)) from first_failure
         return safe_results
 
     def get_market_data(
@@ -822,12 +1000,26 @@ class ApiBB(BloombergApi):
     def __init__(self) -> None:
         super().__init__()
 
-    def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
+    def _index_member_tickers(self, indices: Union[str, list[str]]) -> list[str]:
+        """Fetch INDX_MEMBERS tickers; a failure string becomes ConnectionError."""
         if isinstance(indices, str):
             indices = [indices]
         self.start()
         tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        return list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
+        if isinstance(tickers, str):
+            raise ConnectionError(tickers)
+        members: list[str] = []
+        for row in tickers:
+            value = row.get("Member Ticker and Exchange Code") if isinstance(row, dict) else None
+            if not isinstance(value, str) or not value:
+                raise ConnectionError("Failed to get index members: malformed INDX_MEMBERS rows")
+            members.append(value + " Equity")
+        if not members:
+            raise ConnectionError("Failed to get index members: no INDX_MEMBERS rows")
+        return members
+
+    def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
+        return self._index_member_tickers(indices)
 
     def field_search(self, search_spec: Optional[str]) -> list[dict[str, Any]]:
         """ "
@@ -838,6 +1030,10 @@ class ApiBB(BloombergApi):
         self.start()
         info = super().field_search(search_spec)
         return info
+
+    def field_info(self, field_ids: Union[str, list[str]]) -> Union[list[dict[str, Any]], str]:
+        self.start()
+        return super().field_info(field_ids)
 
     def get_field_data(
         self, tickers: Union[str, list[str]], flds: Union[str, list[str]], **kwargs: Any
@@ -904,7 +1100,12 @@ class ApiBB(BloombergApi):
         return data
 
     async def get_tick_data(
-        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        tickers: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
@@ -922,8 +1123,14 @@ class ApiBB(BloombergApi):
             duration: time period of data (in seconds). If omitted, the request will
             default to 60 seconds
         """
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="tick", tickers=tickers, eventTypes=eventTypes, **kwargs
+            data_type="tick",
+            tickers=tickers,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:
@@ -931,7 +1138,12 @@ class ApiBB(BloombergApi):
         return res
 
     async def get_bar_data(
-        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        tickers: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
@@ -957,8 +1169,14 @@ class ApiBB(BloombergApi):
                 Case 3: `all` == `dvd|split` == adjust for all
                 Case 4: None == Bloomberg default OR use kwargs
         """
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="bar", tickers=tickers, eventTypes=eventTypes, **kwargs
+            data_type="bar",
+            tickers=tickers,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:
@@ -994,11 +1212,7 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_historical_data(members_list, fields, start_date, end_date, **kwargs)
         return data
@@ -1009,11 +1223,7 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_field_data(members_list, flds, **kwargs)
         return data
@@ -1024,27 +1234,31 @@ class ApiBB(BloombergApi):
         if not indices:
             raise ValueError("Please provide index(es)!")
 
-        self.start()
-        if isinstance(indices, str):
-            indices = [indices]
-
-        tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
-        members_list = list(
-            map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers)
-        )
+        members_list = self._index_member_tickers(indices)
         self.start()
         data = super().get_bulk_data(members_list, flds, **kwargs)
         return data
 
     async def get_tick_data_by_index(
-        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        indices: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="tick", tickers=members_list, eventTypes=eventTypes, **kwargs
+            data_type="tick",
+            tickers=members_list,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:
@@ -1052,14 +1266,25 @@ class ApiBB(BloombergApi):
         return res
 
     async def get_bar_data_by_index(
-        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        indices: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="bar", tickers=members_list, eventTypes=eventTypes, **kwargs
+            data_type="bar",
+            tickers=members_list,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:

@@ -202,6 +202,55 @@ def test_get_field_oversized_fields_rejected_before_upstream(
     assert CountingApiBB.calls == []
 
 
+def test_get_field_overlength_ticker_element_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?tickers={'x' * 257}&fields=PX_LAST")
+    assert response.status_code == 400
+    assert "tickers" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_overlength_override_value_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?tickers=ACB&fields=PX_LAST&Currency={'x' * 257}")
+    assert response.status_code == 400
+    assert "Currency" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_string_override_values_still_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (18.3): Flask query values are always strings; the shared scalar
+    # rule must not reject them -- string overrides keep working.
+    counted = _counting_client(monkeypatch)
+    response = counted.get("/getField?tickers=ACB&fields=PX_LAST&Currency=USD")
+    assert response.status_code == 200
+    assert CountingApiBB.calls == ["get_field_data"]
+
+
+def test_get_bql_overlength_expression_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getBQL?expression={'x' * 4097}")
+    assert "expression" in str(response.get_json())
+    assert CountingApiBB.instances == []
+
+
+def test_get_field_search_overlength_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getFieldSearch?search={'x' * 4097}")
+    assert "search" in str(response.get_json())
+    assert CountingApiBB.instances == []
+
+
 def test_get_tick_oversized_event_types_rejected_before_upstream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -332,6 +381,39 @@ def test_get_bar_range_over_30_days_rejected_within_accepted(
     )
     assert accepted.status_code == 200
     assert CountingApiBB.calls == ["get_bar_data"]
+
+
+@pytest.mark.parametrize("route", ["/getBar", "/getTick"])
+def test_intraday_reversed_window_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    # WHY (14.3): reversed explicit windows reject through the shared
+    # validator naming end_datetime, before any native session work.
+    counted = _counting_client(monkeypatch)
+    response = counted.get(
+        f"{route}?tickers=ACB&eventTypes=TRADE"
+        "&start_datetime=2024-01-02T00:00:00&end_datetime=2024-01-01T00:00:00"
+    )
+    assert response.status_code == 400
+    assert "end_datetime" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+@pytest.mark.parametrize("route", ["/getBar", "/getTick"])
+def test_intraday_equal_and_one_sided_windows_accepted(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    # WHY (14.3): only explicit reversed windows reject; equal timestamps
+    # and one-sided defaults keep existing behavior.
+    counted = _counting_client(monkeypatch)
+    for suffix in (
+        "&start_datetime=2024-01-01T00:00:00&end_datetime=2024-01-01T00:00:00",
+        "&start_datetime=2024-01-02T00:00:00",
+        "&end_datetime=2024-01-01T00:00:00",
+    ):
+        response = counted.get(f"{route}?tickers=ACB&eventTypes=TRADE{suffix}")
+        assert response.status_code == 200, suffix
+    assert len(CountingApiBB.calls) == 3
 
 
 def test_route_value_error_is_returned_as_json_string(

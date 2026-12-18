@@ -1,5 +1,5 @@
 import os
-from typing import Any, Union
+from typing import Any, Union, cast
 
 from blp1 import ApiBB
 from dotenv import dotenv_values
@@ -10,14 +10,16 @@ from overrides import (
     validate_fields,
     validate_intraday_keys,
     validate_intraday_window,
+    validate_override_values,
     validate_refdata_keys,
+    validate_text_param,
     validate_tickers,
 )
 
 # from stock_info import StockInfoReportGenerator
 from session_pool import SessionPool
 from stock_info_1 import StockInfoReportGenerator
-from utils import resolve_env, resolve_pool_settings
+from utils import create_pooled_api, create_session_pool, resolve_env
 from waitress import serve
 
 config = {**dotenv_values(".env.development"), **os.environ}
@@ -43,32 +45,19 @@ class _LeaseApiProxy:
 
 
 def _create_pooled_api() -> ApiBB:
-    api = ApiBB()
-    try:
-        api.start()
-    except BaseException as exc:
-        try:
-            confirmed = api.close()
-        except Exception:
-            confirmed = False
-        # Pool quarantines reserved slot when stop after native creation unconfirmed.
-        try:
-            setattr(exc, "stop_confirmed", confirmed)
-        except Exception:
-            pass
-        raise
-    return api
+    return cast(ApiBB, create_pooled_api(ApiBB))
 
 
-_pool_size, _pool_wait_seconds = resolve_pool_settings(config)
-session_pool = SessionPool(_create_pooled_api, size=_pool_size, wait_seconds=_pool_wait_seconds)
+session_pool = create_session_pool(config, _create_pooled_api)
 
 
 @app.route("/getFieldSearch", methods=["GET"])
 def field_search() -> Response:
+    search = request.args.get("search", type=str)
     try:
+        validate_text_param(search, "search")
         with session_pool.acquire() as api:
-            data = api.field_search(request.args.get("search", type=str))
+            data = api.field_search(search)
         return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
@@ -101,6 +90,7 @@ def get_field_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
+        validate_override_values(optional_params)
         with session_pool.acquire() as api:
             data = api.get_field_data(tickers=tickers, flds=fields, **optional_params)
         return jsonify(data)
@@ -125,6 +115,7 @@ def get_bulk_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
+        validate_override_values(optional_params)
         with session_pool.acquire() as api:
             data = api.get_bulk_data(tickers=tickers, flds=fields, **optional_params)
         return jsonify(data)
@@ -412,6 +403,7 @@ async def get_stock_info() -> Response:
 def get_bql() -> Response:
     expression = request.args.get("expression", type=str)
     try:
+        validate_text_param(expression, "expression")
         with session_pool.acquire() as api:
             data = api.get_bql_data(expression)
         return jsonify(data)

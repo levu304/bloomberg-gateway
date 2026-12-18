@@ -1,6 +1,9 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
+
+from pytz import UnknownTimeZoneError, timezone
 
 PRSV_COLS: list[str] = [
     "raw",
@@ -107,6 +110,11 @@ MAX_EVENT_TYPES = 10
 MAX_DURATION_SECONDS = 2592000
 MAX_INTERVAL_MINUTES = 1440
 MAX_RANGE_DAYS = 30
+# String length caps (shared by Flask routes and MCP tools): list elements
+# and override values are short tokens; free-text parameters may be longer.
+MAX_LIST_ELEMENT_CHARS = 256
+MAX_OVERRIDE_VALUE_CHARS = 256
+MAX_FREE_TEXT_CHARS = 4096
 
 _ELEMENT_KEYS: frozenset[str] = frozenset(ELEM_KEYS) | frozenset(ELEM_KEYS.values())
 REFDATA_ALLOWED_KEYS: frozenset[str] = _ELEMENT_KEYS | frozenset(PRSV_COLS) | {"DVD_Start_Dt"}
@@ -125,6 +133,10 @@ def _validate_list(values: Sequence[str], name: str, cap: int, *, required: bool
         raise ValueError(f"{name}: at least 1 required")
     if len(values) > cap:
         raise ValueError(f"{name}: at most {cap} allowed, got {len(values)}")
+    if any(not value.strip() for value in values):
+        raise ValueError(f"{name}: values must not be blank")
+    if any(len(value) > MAX_LIST_ELEMENT_CHARS for value in values):
+        raise ValueError(f"{name}: elements at most {MAX_LIST_ELEMENT_CHARS} characters allowed")
 
 
 def validate_tickers(tickers: Sequence[str]) -> None:
@@ -132,14 +144,31 @@ def validate_tickers(tickers: Sequence[str]) -> None:
     _validate_list(tickers, "tickers", MAX_TICKERS, required=True)
 
 
+def validate_indices(indices: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_TICKERS indices are supplied."""
+    _validate_list(indices, "indices", MAX_TICKERS, required=True)
+
+
 def validate_fields(fields: Sequence[str]) -> None:
     """Raise ValueError unless 1..MAX_FIELDS fields are supplied."""
     _validate_list(fields, "fields", MAX_FIELDS, required=True)
 
 
-def validate_event_types(event_types: Sequence[str]) -> None:
-    """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied."""
-    _validate_list(event_types, "eventTypes", MAX_EVENT_TYPES, required=False)
+def validate_field_ids(field_ids: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_FIELDS field ids are supplied.
+
+    Errors name ``field_ids`` (the MCP ``bloomberg_get_field_info`` parameter),
+    not ``fields``.
+    """
+    _validate_list(field_ids, "field_ids", MAX_FIELDS, required=True)
+
+
+def validate_event_types(event_types: Sequence[str], *, required: bool = False) -> None:
+    """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied.
+
+    With ``required=True``, an empty list is also rejected.
+    """
+    _validate_list(event_types, "eventTypes", MAX_EVENT_TYPES, required=required)
 
 
 def _validate_keys(keys: Iterable[str], allowed: frozenset[str]) -> None:
@@ -158,6 +187,37 @@ def validate_intraday_keys(keys: Iterable[str]) -> None:
     _validate_keys(keys, INTRADAY_ALLOWED_KEYS)
 
 
+def validate_text_param(value: Any, name: str) -> None:
+    """Raise ValueError naming ``name`` when a free-text value is over-length.
+
+    Non-string values (including ``None`` for missing Flask query params)
+    pass: required/blank rules stay with the caller or pydantic model.
+    """
+    if isinstance(value, str) and len(value) > MAX_FREE_TEXT_CHARS:
+        raise ValueError(f"{name}: at most {MAX_FREE_TEXT_CHARS} characters allowed")
+
+
+def validate_override_values(overrides: Mapping[str, Any]) -> None:
+    """Raise ValueError naming the override key for unsupported value types.
+
+    Allowed scalars: strings (within the length cap), booleans, integers,
+    and finite floats. Containers and null reject instead of being coerced
+    downstream, which would hide caller errors. Flask query values are
+    always strings, so they keep their current behavior.
+    """
+    for key, value in overrides.items():
+        if isinstance(value, str):
+            if len(value) > MAX_OVERRIDE_VALUE_CHARS:
+                raise ValueError(f"{key}: at most {MAX_OVERRIDE_VALUE_CHARS} characters allowed")
+        elif isinstance(value, bool) or isinstance(value, int):
+            continue
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"{key}: must be a finite number, got {value!r}")
+        else:
+            raise ValueError(f"{key}: unsupported override value type {type(value).__name__}")
+
+
 def parse_int_param(value: Any, name: str) -> int:
     """Convert a query value to int, raising ValueError naming the parameter."""
     try:
@@ -166,10 +226,19 @@ def parse_int_param(value: Any, name: str) -> int:
         raise ValueError(f"{name}: must be an integer, got {value!r}") from None
 
 
-def validate_intraday_window(params: Mapping[str, Any]) -> None:
-    """Validate interval/duration integers and the 30-day datetime range.
+INTRADAY_DATETIME_FMT = "%Y-%m-%dT%H:%M:%S"
 
-    The range check is skipped when either datetime is unparseable.
+
+def validate_intraday_window(params: Mapping[str, Any]) -> None:
+    """Validate interval/duration, each supplied datetime, ``tz``, and range.
+
+    Each supplied ``start_datetime``/``end_datetime`` must parse as
+    ``YYYY-MM-DDTHH:MM:SS`` (one-sided windows included); a supplied ``tz``
+    must be a non-blank pytz-resolvable name — the same rules the intraday
+    handlers apply downstream. The 30-day range check runs only when both
+    datetimes parse. An explicit ``end_datetime`` before ``start_datetime``
+    is reversed and rejects naming ``end_datetime``; equal timestamps and
+    one-sided windows keep existing behavior.
     """
     if "interval" in params:
         interval = parse_int_param(params["interval"], "interval")
@@ -183,14 +252,28 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
             raise ValueError(f"duration: at most {MAX_DURATION_SECONDS} allowed, got {duration}")
         if duration < 1:
             raise ValueError(f"duration: at least 1 allowed, got {duration}")
-    if "start_datetime" in params and "end_datetime" in params:
-        fmt = "%Y-%m-%dT%H:%M:%S"
+    parsed: dict[str, datetime] = {}
+    for name in ("start_datetime", "end_datetime"):
+        if name not in params:
+            continue
+        value = params[name]
         try:
-            start = datetime.strptime(str(params["start_datetime"]), fmt)
-            end = datetime.strptime(str(params["end_datetime"]), fmt)
+            parsed[name] = datetime.strptime(str(value), INTRADAY_DATETIME_FMT)
         except ValueError:
-            return
-        if end - start > timedelta(days=MAX_RANGE_DAYS):
+            raise ValueError(f"{name}: must match YYYY-MM-DDTHH:MM:SS, got {value!r}") from None
+    if "tz" in params:
+        tz_value = params["tz"]
+        tz_text = str(tz_value).strip() if tz_value is not None else ""
+        if not tz_text:
+            raise ValueError(f"tz: must be a non-blank timezone name, got {tz_value!r}")
+        try:
+            timezone(tz_text)
+        except UnknownTimeZoneError:
+            raise ValueError(f"tz: unknown timezone {tz_value!r}") from None
+    if "start_datetime" in parsed and "end_datetime" in parsed:
+        if parsed["end_datetime"] < parsed["start_datetime"]:
+            raise ValueError("end_datetime: must not precede start_datetime")
+        if parsed["end_datetime"] - parsed["start_datetime"] > timedelta(days=MAX_RANGE_DAYS):
             raise ValueError(f"start_datetime/end_datetime range exceeds {MAX_RANGE_DAYS} days")
 
 

@@ -1,9 +1,10 @@
 import math
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, Optional
 
 import pandas as pd
+from session_pool import SessionPool
 
 
 def resolve_env(config: Mapping[str, Any]) -> str:
@@ -32,6 +33,41 @@ def resolve_pool_settings(config: Mapping[str, Any]) -> tuple[int, float]:
     except (TypeError, ValueError):
         pass
     return size, wait
+
+
+def create_pooled_api(api_cls: Optional[Callable[[], Any]] = None) -> Any:
+    """Create a started pooled API; stop-unconfirmed failures quarantine the slot.
+
+    Lazy ``blp1`` import: ``blp1`` imports this module at load time.
+    ``app.py`` passes its module-level ``ApiBB`` so existing patching keeps working.
+    """
+    if api_cls is None:
+        from blp1 import ApiBB
+
+        api_cls = ApiBB
+    api = api_cls()
+    try:
+        api.start()
+    except BaseException as exc:
+        try:
+            confirmed = api.close()
+        except Exception:
+            confirmed = False
+        # Pool quarantines reserved slot when stop after native creation unconfirmed.
+        try:
+            setattr(exc, "stop_confirmed", confirmed)
+        except Exception:
+            pass
+        raise
+    return api
+
+
+def create_session_pool(
+    config: Mapping[str, Any], factory: Optional[Callable[[], Any]] = None
+) -> SessionPool:
+    """Shared pool construction for the Flask and MCP entrypoints (one drift-free path)."""
+    size, wait_seconds = resolve_pool_settings(config)
+    return SessionPool(factory or create_pooled_api, size=size, wait_seconds=wait_seconds)
 
 
 def fmt_dt(dt: Any, fmt: str = "%Y-%m-%d") -> str:

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import time
 from datetime import datetime, timedelta
@@ -10,6 +11,8 @@ from overrides import proc_elms
 from pytz import timezone
 
 nest_asyncio.apply()
+
+logger = logging.getLogger(__name__)
 
 
 class IntradayBarEventHandler(object):
@@ -130,8 +133,12 @@ class IntradayBarEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    # PR #86 (17.1): native rejection is an upstream
+                    # failure, not valid empty data. Record a generic
+                    # rejection (raw payload stays server-side, never in
+                    # client errors); process_intra maps handler.error
+                    # to ConnectionError.
+                    self.error = "Intraday request rejected"
                     continue
 
                 data = msg["barData"]["barTickData"]
@@ -164,8 +171,8 @@ class IntradayTickEventHandler(object):
         self,
         ticker: str,
         eventType: Union[str, list[str]] = "TRADE",
-        start_datetime: Optional[str] = None,
-        end_datetime: Optional[str] = None,
+        start_datetime: Optional[Any] = None,
+        end_datetime: Optional[Any] = None,
         duration: int = 60,
         tz: str = "Asia/Ho_Chi_Minh",
     ) -> None:
@@ -178,7 +185,21 @@ class IntradayTickEventHandler(object):
         self.error: Optional[str] = None
         self._process_time(start_datetime, end_datetime)
 
-    def _process_time(self, start: Optional[str], end: Optional[str]) -> None:
+    def _process_time(self, start: Optional[Any], end: Optional[Any]) -> None:
+        # PRE-RESOLVED (MCP) ENDPOINTS: already aware datetimes from
+        # mcp_tools resolution pass through unchanged. Legacy callers pass
+        # naive server-local strings and keep the pre-existing astimezone
+        # behavior below (Flask /getTick unchanged).
+        resolved_start = start if isinstance(start, datetime) and start.tzinfo is not None else None
+        resolved_end = end if isinstance(end, datetime) and end.tzinfo is not None else None
+
+        def located(value: Optional[Any], resolved: Optional[datetime]) -> datetime:
+            if resolved is not None:
+                return resolved
+            return datetime.strptime(cast(str, value), "%Y-%m-%dT%H:%M:%S").astimezone(
+                timezone(self.tz)
+            )
+
         # if no end_date_time and no start_date_time, set default start_date_time to now - interval
         if start is None and end is None:
             self.end_date_time = datetime.now(tz=timezone(self.tz))
@@ -186,25 +207,17 @@ class IntradayTickEventHandler(object):
         # if no end date time and start_date_time is not None,
         # set default end_date_time to start_date_time + interval
         elif end is None and start is not None:
-            self.start_date_time = datetime.strptime(start, "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
+            self.start_date_time = located(start, resolved_start)
             self.end_date_time = self.start_date_time + timedelta(seconds=self.duration)
         # if no start_date_time and end_date_time is not None,
         # set default start_date_time to end_date_time - interval
         elif start is None and end is not None:
-            self.end_date_time = datetime.strptime(end, "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
+            self.end_date_time = located(end, resolved_end)
             self.start_date_time = self.end_date_time - timedelta(seconds=self.duration)
         # if both start_date_time and end_date_time are not None
         else:
-            self.end_date_time = datetime.strptime(cast(str, end), "%Y-%m-%dT%H:%M:%S").astimezone(
-                timezone(self.tz)
-            )
-            self.start_date_time = datetime.strptime(
-                cast(str, start), "%Y-%m-%dT%H:%M:%S"
-            ).astimezone(timezone(self.tz))
+            self.end_date_time = located(end, resolved_end)
+            self.start_date_time = located(start, resolved_start)
 
     def processEvent(self, event: blpapi.Event, session: blpapi.Session) -> None:
         event_type = event.eventType()
@@ -261,8 +274,9 @@ class IntradayTickEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    # PR #86 (17.1): see bar handler -- generic rejection
+                    # via handler.error, raw payload never reaches clients.
+                    self.error = "Intraday request rejected"
                     continue
 
                 data = msg["tickData"]["tickData"]
@@ -295,7 +309,37 @@ async def process_intra(
     eventType: Union[str, list[str]] = "TRADE",
     timeout: float = 60.0,
     **kwargs: Any,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch one intraday series on a transient native session.
+
+    Returns ``(prices, stop_confirmed)``. Cleanup runs on every path and
+    never replaces the fetch outcome: a stop that raises or returns false
+    is logged and reported as ``stop_confirmed=False``, so admission
+    control can quarantine capacity whose session may still be live until
+    restart. Callers may pass ``stop_outcome={}`` to receive the same
+    confirmation in worker-owned state: it is written before any raised
+    outcome (including cancellation) escapes, so admission need not rely
+    on exception attributes surviving task or gather boundaries (on
+    Python 3.10 a cancelled task hands its awaiter a fresh
+    ``CancelledError`` without custom attributes).
+
+    Cleanup scope starts immediately after session construction: a
+    ``startAsync()`` that returns false or raises still gets one stop
+    attempt, and the startup failure stays the raised outcome. Blocking
+    ``stop()`` runs off the event loop (verified thread-safe on
+    installed blpapi: wrapper calls the native stop and joins the
+    consumer thread from any thread) so a slow shutdown cannot stall
+    unrelated requests on the event loop. Callers may pass
+    ``stop_executor=`` to run the stop on a dedicated executor instead
+    of the loop default; the MCP server does (PR #88), so saturated
+    synchronous-tool workers cannot delay shutdown. Flask passes
+    nothing and keeps the default-executor path. The cleanup task is
+    shielded and awaited to completion even under repeated
+    cancellation; the caller keeps its permit until the outcome is
+    recorded.
+    """
+    stop_outcome = kwargs.pop("stop_outcome", None)
+    stop_executor = kwargs.pop("stop_executor", None)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
@@ -304,8 +348,16 @@ async def process_intra(
     duration = kwargs.pop("duration", 60)
     handler: Union[IntradayTickEventHandler, IntradayBarEventHandler]
     if data_type == "tick":
+        # Forward tz for pre-resolved aware endpoints (MCP). Legacy string
+        # endpoints keep the handler default with the pre-existing
+        # server-local parse, so Flask /getTick behavior is unchanged.
         handler = IntradayTickEventHandler(
-            ticker, eventType, start_datetime, end_datetime, duration
+            ticker,
+            eventType,
+            start_datetime,
+            end_datetime,
+            duration,
+            tz=kwargs.pop("tz", "Asia/Ho_Chi_Minh"),
         )
     else:
         handler = IntradayBarEventHandler(
@@ -313,11 +365,13 @@ async def process_intra(
         )
     session = blpapi.Session(sessionOptions, handler.processEvent)
 
-    # Start Session
-    if not session.startAsync():
-        raise ConnectionError("Failed to start async session.")
-
+    result: Optional[list[dict[str, Any]]] = None
+    outcome: Optional[BaseException] = None
     try:
+        # Start Session. False/exception here still enters cleanup below:
+        # the constructed session may hold native resources.
+        if not session.startAsync():
+            raise ConnectionError("Failed to start async session.")
         deadline = time.monotonic() + timeout
         while not handler.bEnd:
             if time.monotonic() >= deadline:
@@ -325,6 +379,43 @@ async def process_intra(
             await asyncio.sleep(0)
         if handler.error is not None:
             raise ConnectionError(f"{handler.error} for {ticker}")
-        return handler.get_price()
-    finally:
-        session.stop()
+        result = handler.get_price()
+    except BaseException as exc:
+        outcome = exc
+        result = None
+
+    async def _stop_once() -> bool:
+        try:
+            if stop_executor is None:
+                stopped = await asyncio.to_thread(session.stop)
+            else:
+                loop = asyncio.get_running_loop()
+                stopped = await loop.run_in_executor(stop_executor, session.stop)
+        except Exception:
+            logger.exception("Failed to stop intraday session for %s", ticker)
+            return False
+        if not stopped:
+            logger.error(
+                "Intraday session stop could not be confirmed for %s: stop() returned %r",
+                ticker,
+                stopped,
+            )
+        return bool(stopped)
+
+    # Shield cleanup and keep awaiting the same task under repeated
+    # cancellation: settling on cancellation alone would free capacity
+    # while the native session may still be live.
+    cleanup = asyncio.ensure_future(_stop_once())
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            if outcome is None:
+                outcome = asyncio.CancelledError()
+            continue
+    stopped = cleanup.result()
+    if isinstance(stop_outcome, dict):
+        stop_outcome["stop_confirmed"] = bool(stopped)
+    if outcome is not None:
+        raise outcome
+    return cast(list[dict[str, Any]], result), bool(stopped)

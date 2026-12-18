@@ -215,10 +215,26 @@ After constructing a native intraday session, the server SHALL attempt shutdown 
 - **THEN** cancellation propagates and the permit remains held until cleanup finishes
 - **AND** confirmed shutdown restores the permit, while unconfirmed shutdown quarantines it until process restart
 
+### Requirement: Intraday fan-out outcome handling
+
+Native intraday bar and tick `responseError` responses SHALL count as upstream failures, not valid empty data. When no worker is cancelled, ordinary failures SHALL NOT discard results from successful workers. If any worker is cancelled, the shared intraday call SHALL propagate cancellation after cleanup and permit settlement, without returning data.
+
 #### Scenario: All intraday requests fail
 
 - **WHEN** every per-ticker intraday request in a call fails
 - **THEN** the tool error identifies a connection failure and contains no data rows
+
+#### Scenario: Bloomberg rejects all bar or tick requests
+- **WHEN** every native request returns `responseError`
+- **THEN** the MCP call returns a connection tool error with no data rows or raw upstream error payload
+
+#### Scenario: Valid empty data or ordinary partial success
+- **WHEN** at least one native request succeeds and no worker is cancelled
+- **THEN** the tool returns only rows from successful requests, or a successful empty result if they have no rows
+
+#### Scenario: A single worker is cancelled
+- **WHEN** one worker is cancelled while its siblings may still return data
+- **THEN** the shared call propagates cancellation after worker cleanup and permit settlement, without returning sibling results
 
 #### Scenario: Partial intraday failure
 

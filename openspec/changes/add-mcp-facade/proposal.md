@@ -5,6 +5,7 @@
 LLM clients speak MCP, not this gateway's Flask GET routes, so Bloomberg data is inaccessible to them without hand-rolled HTTP calls per query. The upstream Bloomberg-MCP server (QmQsun fork) defines a useful 18-tool surface, but its singleton session, cache, and circuit breaker would discard this gateway's hardened session pooling, bounded timeouts, and input validation. Add an MCP facade over the existing `ApiBB` layer instead: same terminal calls, same guarantees, MCP-shaped surface.
 
 ## What Changes
+- PR #86 review follow-up: distinguish native intraday rejection from valid empty data, and propagate worker cancellation without returning data. No new API or capability.
 
 - PR #85 review follow-up: confirm native intraday shutdown after startup failure and keep MCP request handling responsive during shutdown. No new API or capability.
 

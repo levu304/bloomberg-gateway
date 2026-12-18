@@ -174,6 +174,12 @@ Alternative: approximate field-info from `field_search` matches (rejected: retur
 
 No data migration; Flask service untouched. Rollout: (1) add dependencies and MCP modules behind the new entrypoint only; (2) validate with a local streamable-http MCP client against the fake-`blpapi` test suite, then against an authorized terminal in a spike session; (3) bind loopback by default, and non-loopback only with a key behind a TLS-terminating proxy or trusted private network per D7. Rollback: stop/remove the MCP entrypoint and its dependencies — Flask routes, pool, and terminal wiring are unchanged, so rollback is process removal, not a code revert of existing behavior. Production data-route enablement still requires the README workflow-approval measurement gate.
 
+### Preserve intraday failure and cancellation outcomes (PR #86)
+
+In both native response callbacks, record a generic rejection message for `responseError` before signaling completion. Keep the raw payload out of client errors. `process_intra` already maps `handler.error` to `ConnectionError`; reuse that path instead of adding a separate tool-layer check, which cannot distinguish rejection from a valid empty series. Ordinary partial success still returns only successful rows.
+
+After `gather(..., return_exceptions=True)` settles, propagate any worker `CancelledError` before filtering ordinary exceptions. Do not treat cancellation as an upstream failure or flatten it as row data. Keep existing worker-owned shutdown confirmation and permit settlement unchanged. This shared behavior also applies to Flask intraday callers; successful response formats remain unchanged.
+
 ## Open Questions
 
 - Exact extra settings beyond `MCP_MAX_ROWS`/`MCP_MAX_CHARS` (none planned) and the pinned `mcp` upper-bound verification — resolvable during implementation without spec changes.

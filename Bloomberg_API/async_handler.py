@@ -133,8 +133,12 @@ class IntradayBarEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    # PR #86 (17.1): native rejection is an upstream
+                    # failure, not valid empty data. Record a generic
+                    # rejection (raw payload stays server-side, never in
+                    # client errors); process_intra maps handler.error
+                    # to ConnectionError.
+                    self.error = "Intraday request rejected"
                     continue
 
                 data = msg["barData"]["barTickData"]
@@ -264,8 +268,9 @@ class IntradayTickEventHandler(object):
                 msgDict = msg.toPy()
 
                 if "responseError" in msgDict:
-                    responseError = msg["responseError"]
-                    print(f"REQUEST FAILED: {responseError}")
+                    # PR #86 (17.1): see bar handler -- generic rejection
+                    # via handler.error, raw payload never reaches clients.
+                    self.error = "Intraday request rejected"
                     continue
 
                 data = msg["tickData"]["tickData"]

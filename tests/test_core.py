@@ -3827,14 +3827,48 @@ def test_process_intra_terminal_failure_raises_connection_error_promptly(
 
 
 @pytest.mark.parametrize("kind", ["tick", "bar"])
-def test_process_intra_response_error_returns_collected_prices_promptly(
+def test_process_intra_response_error_raises_connection_error_promptly(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
+    # WHY (17.1): a native responseError is an upstream rejection, not a
+    # valid empty series. process_intra must surface it through the
+    # existing handler.error -> ConnectionError path so fan-out can
+    # classify all-rejected calls as connection failures. The raw
+    # upstream payload stays out of the raised message (sanitized):
+    # handler.error holds only the generic rejection text.
     event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
     msg = ScriptedMessage(
-        py_value={"responseError": "bad ticker"},
-        payload={"responseError": "bad ticker"},
+        py_value={"responseError": "bad ticker secret-payload"},
+        payload={"responseError": "bad ticker secret-payload"},
     )
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+
+    async def run() -> Any:
+        return await asyncio.wait_for(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg, timeout=60.0),
+            timeout=2,
+        )
+
+    with pytest.raises(ConnectionError) as excinfo:
+        asyncio.run(run())
+    assert "secret-payload" not in str(excinfo.value)
+    assert "bad ticker" not in str(excinfo.value)
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_process_intra_valid_empty_response_returns_empty(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # WHY (17.1): a successful response with no rows is valid empty data,
+    # distinct from responseError rejection: it returns ([], True) and
+    # must not raise.
+    event_arg: Union[str, list[str]] = ["TRADE"] if kind == "tick" else "TRADE"
+    if kind == "tick":
+        payload: dict[str, Any] = {"tickData": {"tickData": []}}
+    else:
+        payload = {"barData": {"barTickData": []}}
+    msg = ScriptedMessage(py_value={"data": payload}, payload=payload)
     _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
 
     async def run() -> Any:
@@ -3872,6 +3906,68 @@ def test_get_intraday_data_partial_failure_returns_successful_rows(
     monkeypatch.setattr(blp1_module, "process_intra", flaky_process_intra)
     api = _make_api(monkeypatch, ScriptedSession([]))
     assert asyncio.run(api.get_intraday_data("tick", ["ACB", "XYZ"], ["TRADE"])) == [[{"row": 1}]]
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+def test_get_intraday_data_all_rejected_without_data_raises_sanitized(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # WHY (17.1): every worker rejected via native responseError (surfaced
+    # as ConnectionError by process_intra) must fail the whole call with a
+    # sanitized connection error carrying no rows and no raw upstream
+    # payload. Uses the real process_intra coroutine + scripted session.
+    secret = "rejected-secret-payload"
+    msg = ScriptedMessage(
+        py_value={"responseError": secret},
+        payload={"responseError": secret},
+    )
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    event_types: Any = ["TRADE"]
+    with pytest.raises(ConnectionError) as excinfo:
+        asyncio.run(api.get_intraday_data(kind, ["ACB", "XYZ"], event_types))
+    assert secret not in str(excinfo.value)
+
+
+def test_get_intraday_data_mixed_rejection_and_success_returns_success_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (17.1): mixed outcome -- one worker rejected (responseError ->
+    # ConnectionError via the real coroutine), one ordinary failure, one
+    # success -- returns only the successful rows; failures logged, not
+    # fatal. Per-ticker scripting needs per-instance events, so the
+    # rejection is driven through a fake process_intra raising the same
+    # ConnectionError shape the real coroutine raises for responseError.
+    async def mixed_process_intra(
+        _options: Any, _data_type: Any, ticker: Any, _event_types: Any, **_kwargs: Any
+    ) -> Any:
+        if ticker == "REJ":
+            raise ConnectionError("Intraday request rejected for REJ")
+        if ticker == "BAD":
+            raise ConnectionError("session down")
+        return ([{"row": 1}], True)
+
+    monkeypatch.setattr(blp1_module, "process_intra", mixed_process_intra)
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    assert asyncio.run(api.get_intraday_data("tick", ["REJ", "BAD", "OK"], ["TRADE"])) == [
+        [{"row": 1}]
+    ]
+
+
+def test_get_intraday_data_valid_empty_success_returns_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (17.1): at least one worker succeeded with no rows (valid empty
+    # response) -> successful empty result, not a connection error.
+    msg = ScriptedMessage(
+        py_value={"tickData": {"tickData": []}},
+        payload={"tickData": {"tickData": []}},
+    )
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [msg])])
+    assert asyncio.run(api.get_intraday_data("tick", ["ACB"], ["TRADE"])) == [[]]
 
 
 def test_get_intraday_data_fanout_bounded_to_two_live_sessions(

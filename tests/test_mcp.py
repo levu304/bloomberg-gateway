@@ -2345,6 +2345,159 @@ def test_real_native_slow_shutdown_does_not_stall_unrelated_or_settle_early_on_c
     assert asyncio.run(run()) == {"instances": 3}
 
 
+# --- 17.x PR #86 follow-up: responseError rejection + worker cancellation ----
+
+
+@pytest.mark.parametrize("handler", ["bars", "ticks"])
+def test_intraday_all_response_error_is_sanitized_connection_tool_error(
+    monkeypatch: pytest.MonkeyPatch, handler: str
+) -> None:
+    # WHY (17.1): every native request rejected via responseError must
+    # surface as a sanitized connection tool error with no data rows and
+    # no raw upstream payload -- through the real process_intra coroutine
+    # and MCP fan-out, not a fake ApiBB.
+    _reset_native_limiter()
+    secret = "rejected-secret-payload"
+    msg = ScriptedMessage(
+        py_value={"responseError": secret},
+        payload={"responseError": secret},
+    )
+    events = [ScriptedEvent(blpapi.Event.RESPONSE, [msg])]
+    _reset_async_session(monkeypatch, events)
+    api = _real_native_api(monkeypatch)
+    _reset_async_session(monkeypatch, events)
+
+    def factory() -> Any:
+        return api
+
+    inp: Any = (
+        IntradayBarsInput(tickers=["AAA", "BBB"], eventTypes=["TRADE"])
+        if handler == "bars"
+        else IntradayTicksInput(tickers=["AAA", "BBB"], eventTypes=["TRADE"])
+    )
+    tool = get_intraday_bars if handler == "bars" else get_intraday_ticks
+    with pytest.raises(ToolError, match=r"connection") as excinfo:
+        asyncio.run(tool(inp, api_factory=factory))
+    assert secret not in str(excinfo.value)
+
+
+def test_intraday_valid_empty_response_is_successful_empty_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (17.1): a successful native response with no rows is valid empty
+    # data: the tool returns a successful empty result, not an error.
+    _reset_native_limiter()
+    msg = ScriptedMessage(
+        py_value={"barData": {"barTickData": []}},
+        payload={"barData": {"barTickData": []}},
+    )
+    events = [ScriptedEvent(blpapi.Event.RESPONSE, [msg])]
+    _reset_async_session(monkeypatch, events)
+    api = _real_native_api(monkeypatch)
+    _reset_async_session(monkeypatch, events)
+
+    def factory() -> Any:
+        return api
+
+    out = asyncio.run(
+        get_intraday_bars(
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+        )
+    )
+    assert out == []
+
+
+def test_fanout_one_worker_cancelled_propagates_without_sibling_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (17.2): when one fan-out worker is cancelled while a sibling
+    # returns data, the shared call must propagate cancellation after
+    # cleanup and permit settlement -- never flatten sibling rows into a
+    # result. Drives the real process_intra coroutine through MCP fan-out
+    # with synchronization events, not elapsed sleeps.
+    _reset_native_limiter()
+
+    async def run() -> dict[str, Any]:
+        _reset_async_session(monkeypatch, [], stop_result=True)
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(monkeypatch, [], stop_result=True)
+
+        def factory() -> Any:
+            return api
+
+        call = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA", "BBB"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        # Both workers hold native sessions. Release the sibling and let
+        # its worker fully return data (session stopped) before
+        # cancelling, so the cancelled worker coexists with returned
+        # sibling data -- the call must still propagate cancellation
+        # instead of returning that data.
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 2)
+        _release_native_session(1)
+        await _wait_for_condition(lambda: ScriptedAsyncSession.instances[1].stop_calls == 1)
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        assert call.cancelled()
+        # Both native sessions stopped exactly once (cleanup ran).
+        assert len(ScriptedAsyncSession.instances) == 2
+        assert all(inst.stop_calls == 1 for inst in ScriptedAsyncSession.instances)
+        limiter = mcp_tools._native_session_slot()
+        assert limiter.quarantined_count == 0
+        # Confirmed cleanup restored both permits: a fresh call completes.
+        follow = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 3)
+        _release_native_session(2)
+        out = await asyncio.wait_for(follow, timeout=2)
+        assert out == []
+        return {"instances": len(ScriptedAsyncSession.instances)}
+
+    assert asyncio.run(run()) == {"instances": 3}
+
+
+def test_fanout_cancelled_worker_never_returns_sibling_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (17.2): direct fan-out regression with one worker raising
+    # CancelledError and a sibling returning data: get_intraday_data must
+    # propagate cancellation before flattening, and settle each permit
+    # exactly once (confirmed stop restores capacity).
+    import blp1
+
+    _reset_native_limiter()
+
+    async def cancelling_process_intra(
+        _options: Any, _data_type: Any, ticker: Any, _event_type: Any, **kwargs: Any
+    ) -> Any:
+        stop_outcome = kwargs.get("stop_outcome")
+        if ticker == "AAA":
+            raise asyncio.CancelledError()
+        if isinstance(stop_outcome, dict):
+            stop_outcome["stop_confirmed"] = True
+        return ([{"ticker": ticker, "row": 1}], True)
+
+    monkeypatch.setattr(blp1, "process_intra", cancelling_process_intra)
+    api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+    async def run() -> None:
+        limiter = mcp_tools._native_session_slot()
+        with pytest.raises(asyncio.CancelledError):
+            await api.get_intraday_data("tick", ["AAA", "BBB"], ["TRADE"], session_limiter=limiter)
+        # Both permits settled exactly once: no quarantine, capacity back.
+        assert limiter.quarantined_count == 0
+        assert limiter._available == 2
+
+    asyncio.run(run())
+
+
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:
     api, pool = _fake()
     app = build_http_app(build_server(pool, host="[::1]"), "")

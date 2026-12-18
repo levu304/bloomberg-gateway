@@ -129,3 +129,9 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 16.2 Add a regression that holds native shutdown open and verifies an unrelated MCP request completes. Cancel the intraday request during shutdown, including repeated cancellation, and verify the permit stays held until cleanup settles it exactly once. Use synchronization signals rather than elapsed sleeps.
 - [x] 16.3 Confirm native SDK shutdown can run on a worker thread. Extend cleanup scope to cover startup, offload shutdown, and preserve worker-owned outcome reporting, error mapping, and Flask's per-call admission policy.
 - [x] 16.4 Run targeted native lifecycle, MCP, and Flask regressions on Python 3.10 and 3.11. Run strict OpenSpec validation.
+
+## 17. PR #86 OCR Delegate Review Follow-up
+
+- [x] 17.1 Add bar and tick regressions for native `responseError`, valid empty responses, and mixed success and ordinary failure. Record native rejection through `handler.error` and verify all-rejected calls return sanitized connection tool errors without data.
+- [x] 17.2 Add a fan-out regression where one worker is cancelled and a sibling returns data. Propagate cancellation before flattening results, and verify cleanup and permit settlement complete without returning sibling data.
+- [x] 17.3 Run targeted native lifecycle, MCP, and Flask intraday regressions on Python 3.10 and 3.11.

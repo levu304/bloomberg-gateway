@@ -821,6 +821,14 @@ class BloombergApi(object):
         else:
             tasks = [_bounded(ticker, eventType) for ticker in tickers for eventType in eventTypes]
         prices = await asyncio.gather(*tasks, return_exceptions=True)
+        # PR #86 (17.2): a cancelled worker propagates before flattening.
+        # Cancellation is not an ordinary upstream failure: never return
+        # sibling rows. Cleanup and permit settlement already ran inside
+        # each _bounded worker (worker-owned stop_outcome) before gather
+        # settled, so raising here loses no settlement.
+        for result in prices:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
         # Log and filter out exceptions, keep successful lists
         safe_results: list[Any] = []
         first_failure: Optional[Exception] = None

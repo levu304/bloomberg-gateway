@@ -162,4 +162,8 @@ network: the server itself speaks plaintext HTTP, so credentials and
 data traverse it unencrypted. Tool results are structured JSON by
 default (`response_format="markdown"` opts into a capped table with a
 visible truncation notice); failures are structured tool errors
-(validation / connection / upstream), never data rows.
+(validation / connection / upstream), never data rows. Intraday calls
+cap live native sessions at two per MCP process (bar and ticks share the
+bound); a native stop that cannot be confirmed quarantines that permit
+until process restart (the call keeps its original result or error) —
+restart the MCP server to recover quarantined intraday capacity.

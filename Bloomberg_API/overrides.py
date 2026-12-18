@@ -221,7 +221,9 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
     ``YYYY-MM-DDTHH:MM:SS`` (one-sided windows included); a supplied ``tz``
     must be a non-blank pytz-resolvable name — the same rules the intraday
     handlers apply downstream. The 30-day range check runs only when both
-    datetimes parse.
+    datetimes parse. An explicit ``end_datetime`` before ``start_datetime``
+    is reversed and rejects naming ``end_datetime``; equal timestamps and
+    one-sided windows keep existing behavior.
     """
     if "interval" in params:
         interval = parse_int_param(params["interval"], "interval")
@@ -254,6 +256,8 @@ def validate_intraday_window(params: Mapping[str, Any]) -> None:
         except UnknownTimeZoneError:
             raise ValueError(f"tz: unknown timezone {tz_value!r}") from None
     if "start_datetime" in parsed and "end_datetime" in parsed:
+        if parsed["end_datetime"] < parsed["start_datetime"]:
+            raise ValueError("end_datetime: must not precede start_datetime")
         if parsed["end_datetime"] - parsed["start_datetime"] > timedelta(days=MAX_RANGE_DAYS):
             raise ValueError(f"start_datetime/end_datetime range exceeds {MAX_RANGE_DAYS} days")
 

@@ -204,6 +204,7 @@ def test_field_info_malformed_request_construction_raises_connection_error(
 # --- 3.x/4.x mcp_tools handlers, formatter, error mapping ---------------------
 
 import asyncio  # noqa: E402
+import logging  # noqa: E402
 from collections.abc import Callable, Iterator  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 
@@ -552,7 +553,7 @@ def test_overlapping_bar_and_tick_fanout_shares_two_native_session_permits(
         await release_first.wait()
         state["events"].append(("stop", data_type, ticker, event_type))
         state["active"] -= 1
-        return [{"ticker": ticker, "type": event_type}]
+        return ([{"ticker": ticker, "type": event_type}], True)
 
     monkeypatch.setattr(blp1, "process_intra", instrumented_process_intra)
     api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
@@ -628,7 +629,7 @@ def test_failed_and_cancelled_intraday_work_does_not_strand_native_permits(
             await allow_finish.wait()
             if ticker == "BAD":
                 raise ConnectionError("session down")
-            return [{"ticker": ticker, "type": event_type}]
+            return ([{"ticker": ticker, "type": event_type}], True)
         finally:
             state["events"].append(("stop", data_type, ticker, event_type))
             state["active"] -= 1
@@ -1555,6 +1556,385 @@ def test_intraday_valid_datetime_and_tz_reach_factory(handler: Any, inp: Any) ->
         assert forwarded["end_datetime"] == inp.end_datetime
     if inp.tz is not None:
         assert forwarded["tz"] == inp.tz
+
+
+# --- 14.x PR #84 follow-up: reversed windows + unconfirmed-stop quarantine ----
+
+
+@pytest.mark.parametrize("handler", [get_intraday_bars, get_intraday_ticks])
+def test_intraday_reversed_window_rejected_before_factory(handler: Any) -> None:
+    # WHY (14.3): end before start is invalid input, not an empty result;
+    # reject naming end_datetime before capacity or session construction.
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    if handler is get_intraday_bars:
+        inp: Any = IntradayBarsInput(
+            tickers=["AAA"],
+            eventTypes=["TRADE"],
+            start_datetime="2024-01-02T00:00:00",
+            end_datetime="2024-01-01T00:00:00",
+        )
+    else:
+        inp = IntradayTicksInput(
+            tickers=["AAA"],
+            eventTypes=["TRADE"],
+            start_datetime="2024-01-02T00:00:00",
+            end_datetime="2024-01-01T00:00:00",
+        )
+    with pytest.raises(ToolError, match=r"validation.*end_datetime"):
+        asyncio.run(handler(inp, api_factory=factory))
+    assert built == []
+
+
+@pytest.mark.parametrize(
+    ("handler", "inp"),
+    [
+        (
+            get_intraday_bars,
+            IntradayBarsInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                start_datetime="2024-01-01T00:00:00",
+                end_datetime="2024-01-01T00:00:00",
+            ),
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(
+                tickers=["AAA"],
+                eventTypes=["TRADE"],
+                start_datetime="2024-01-01T00:00:00",
+                end_datetime="2024-01-01T00:00:00",
+            ),
+        ),
+        (
+            get_intraday_bars,
+            IntradayBarsInput(
+                tickers=["AAA"], eventTypes=["TRADE"], start_datetime="2024-01-02T00:00:00"
+            ),
+        ),
+        (
+            get_intraday_ticks,
+            IntradayTicksInput(
+                tickers=["AAA"], eventTypes=["TRADE"], end_datetime="2024-01-01T00:00:00"
+            ),
+        ),
+    ],
+)
+def test_intraday_equal_and_one_sided_windows_reach_factory(handler: Any, inp: Any) -> None:
+    # WHY (14.3): only explicit reversed windows reject; equal timestamps
+    # and one-sided defaults keep existing behavior.
+    api, _pool = _fake()
+    out = asyncio.run(handler(inp, api_factory=lambda: api))
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.closed is True
+
+
+def _reset_native_limiter() -> None:
+    # Each quarantine test needs a fresh process-lifetime limiter: the
+    # module limiter is per event loop, and asyncio.run may hand back the
+    # same loop object across tests in this file.
+    mcp_tools._native_session_limiter = None
+    mcp_tools._native_session_limiter_loop = None
+    mcp_tools._intraday_semaphore = None
+    mcp_tools._intraday_semaphore_loop = None
+
+
+def test_unconfirmed_stop_quarantines_one_permit_and_preserves_result(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _reset_native_limiter()
+    # WHY (14.1/14.2): unconfirmed stop must not mask success and must not
+    # free the permit for reuse (the session may still live); the one
+    # remaining healthy permit keeps serving, alone.
+    import blp1
+
+    async def run() -> dict[str, Any]:
+        release = asyncio.Event()
+        later_started = asyncio.Event()
+        state: dict[str, Any] = {"starts": 0, "active": 0, "peak": 0}
+
+        async def fake_process_intra(
+            _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+        ) -> Any:
+            state["starts"] += 1
+            if state["starts"] == 1:
+                return ([{"ticker": ticker, "type": event_type}], False)
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            later_started.set()
+            await release.wait()
+            state["active"] -= 1
+            return ([{"ticker": ticker, "type": event_type}], True)
+
+        monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
+        api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+        def factory() -> Any:
+            return api
+
+        first = await get_intraday_bars(
+            IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+        )
+        assert first == [{"ticker": "AAA", "type": "TRADE"}]
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.wait_for(later_started.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        # Only the one healthy permit can run: no second new native session.
+        assert state["starts"] == 2, state
+        release.set()
+        bars, ticks = await asyncio.gather(bar_task, tick_task)
+        assert bars == [{"ticker": "BBB", "type": "TRADE"}]
+        assert ticks == [{"ticker": "CCC", "type": ["TRADE"]}]
+        return state
+
+    with caplog.at_level(logging.ERROR, logger="mcp_tools"):
+        state = asyncio.run(run())
+    assert state["starts"] == 3
+    assert state["peak"] == 1
+    assert "quarantined" in caplog.text
+    assert "restart" in caplog.text
+
+
+def test_both_permits_quarantined_queued_and_new_work_fail_without_session(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _reset_native_limiter()
+    # WHY (14.1/14.2): with both permits quarantined, queued and new native
+    # work fail as connection errors without creating a session; restart
+    # is the only recovery. The admitted call keeps its successful data.
+    import blp1
+
+    async def run() -> tuple[Any, Any, int]:
+        release = asyncio.Event()
+        two_started = asyncio.Event()
+        state: dict[str, Any] = {"starts": 0}
+
+        async def fake_process_intra(
+            _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+        ) -> Any:
+            state["starts"] += 1
+            if state["starts"] == 2:
+                two_started.set()
+            await release.wait()
+            return ([{"ticker": ticker, "type": event_type}], False)
+
+        monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
+        api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+        def factory() -> Any:
+            return api
+
+        first = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA", "BBB"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await asyncio.wait_for(two_started.wait(), timeout=2)
+        queued = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert state["starts"] == 2, state
+        release.set()
+        first_result = await asyncio.wait_for(first, timeout=2)
+        queued_results = await asyncio.gather(queued, return_exceptions=True)
+        with pytest.raises(ToolError, match=r"connection"):
+            await asyncio.wait_for(
+                get_intraday_bars(
+                    IntradayBarsInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                    api_factory=factory,
+                ),
+                timeout=2,
+            )
+        return first_result, queued_results, state["starts"]
+
+    with caplog.at_level(logging.ERROR, logger="mcp_tools"):
+        first_result, queued_results, starts = asyncio.run(run())
+    assert first_result == [
+        {"ticker": "AAA", "type": "TRADE"},
+        {"ticker": "BBB", "type": "TRADE"},
+    ]
+    assert isinstance(queued_results[0], ToolError)
+    assert "connection" in str(queued_results[0])
+    assert starts == 2
+    assert "quarantined" in caplog.text
+    assert "restart" in caplog.text
+
+
+def test_unconfirmed_stop_after_error_preserves_original_and_quarantines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_native_limiter()
+    # WHY (14.1/14.2): the original classified error wins over the stop
+    # failure; its quarantined permit stays out of circulation while the
+    # healthy permit serves the next call.
+    import blp1
+
+    mode = {"fail": True}
+
+    async def run() -> int:
+        state: dict[str, Any] = {"starts": 0}
+
+        async def fake_process_intra(
+            _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+        ) -> Any:
+            state["starts"] += 1
+            if mode["fail"]:
+                err = ConnectionError("session down")
+                setattr(err, "stop_confirmed", False)
+                raise err
+            return ([{"ticker": ticker, "type": event_type}], True)
+
+        monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
+        api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+        with pytest.raises(ToolError, match=r"connection.*session down"):
+            await get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                api_factory=lambda: api,
+            )
+        mode["fail"] = False
+        out = await get_intraday_bars(
+            IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]), api_factory=lambda: api
+        )
+        assert out == [{"ticker": "BBB", "type": "TRADE"}]
+        return int(state["starts"])
+
+    assert asyncio.run(run()) == 2
+
+
+def test_unconfirmed_stop_on_cancellation_quarantines_permit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_native_limiter()
+    # WHY (14.1/14.2): cancellation propagates and cleanup still decides
+    # the permit: unconfirmed stop after cancel quarantines it, and the
+    # remaining healthy permit serves the next call.
+    import blp1
+
+    async def run() -> int:
+        release = asyncio.Event()
+        started = asyncio.Event()
+        state: dict[str, Any] = {"starts": 0, "stops": 0}
+
+        async def fake_process_intra(
+            _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+        ) -> Any:
+            state["starts"] += 1
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                state["stops"] += 1
+                err = asyncio.CancelledError()
+                setattr(err, "stop_confirmed", False)
+                raise err
+            return ([{"ticker": ticker, "type": event_type}], True)
+
+        monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
+        api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+        def factory() -> Any:
+            return api
+
+        doomed = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        doomed.cancel()
+        await asyncio.gather(doomed, return_exceptions=True)
+        assert doomed.cancelled()
+        assert state["stops"] == 1
+        release.set()
+        out = await asyncio.wait_for(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            ),
+            timeout=2,
+        )
+        assert out == [{"ticker": "CCC", "type": ["TRADE"]}]
+        return int(state["starts"])
+
+    assert asyncio.run(run()) == 2
+
+
+def test_confirmed_stop_after_error_restores_both_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_native_limiter()
+    # WHY (14.1): confirmed cleanup restores capacity in full: after a
+    # confirmed-stop failure, two concurrent calls both get native
+    # sessions again (not just the one remaining permit).
+    import blp1
+
+    async def run() -> dict[str, Any]:
+        release = asyncio.Event()
+        two_active = asyncio.Event()
+        state: dict[str, Any] = {"starts": 0, "active": 0, "peak": 0}
+
+        async def fake_process_intra(
+            _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+        ) -> Any:
+            state["starts"] += 1
+            if state["starts"] == 1:
+                err = ConnectionError("session down")
+                setattr(err, "stop_confirmed", True)
+                raise err
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            if state["active"] == 2:
+                two_active.set()
+            await release.wait()
+            state["active"] -= 1
+            return ([{"ticker": ticker, "type": event_type}], True)
+
+        monkeypatch.setattr(blp1, "process_intra", fake_process_intra)
+        api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+        def factory() -> Any:
+            return api
+
+        with pytest.raises(ToolError, match=r"connection.*session down"):
+            await get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]), api_factory=factory
+            )
+        )
+        await asyncio.wait_for(two_active.wait(), timeout=2)
+        release.set()
+        await asyncio.gather(bar_task, tick_task)
+        return state
+
+    state = asyncio.run(run())
+    assert state["starts"] == 3
+    assert state["peak"] == 2
 
 
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:

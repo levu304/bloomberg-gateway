@@ -433,6 +433,8 @@ class ScriptedAsyncSession:
 
     events_to_drive: ClassVar[list[ScriptedEvent]] = []
     start_async_result: ClassVar[bool] = True
+    stop_result: ClassVar[bool] = True
+    stop_raises: ClassVar[Optional[BaseException]] = None
     instances: ClassVar[list["ScriptedAsyncSession"]] = []
 
     def __init__(self, options: Any = None, handler: Any = None) -> None:
@@ -453,7 +455,10 @@ class ScriptedAsyncSession:
 
     def stop(self) -> bool:
         self.stop_calls += 1
-        return True
+        stop_error = type(self).stop_raises
+        if stop_error is not None:
+            raise stop_error
+        return type(self).stop_result
 
     def openServiceAsync(self, service_name: str, correlation_id: Any = None) -> None:
         self.open_service_async_calls.append((service_name, correlation_id))
@@ -3560,9 +3565,13 @@ def _reset_async_session(
     monkeypatch: pytest.MonkeyPatch,
     events: list[ScriptedEvent],
     start_async_result: bool = True,
+    stop_result: bool = True,
+    stop_raises: Optional[BaseException] = None,
 ) -> None:
     monkeypatch.setattr(ScriptedAsyncSession, "events_to_drive", events)
     monkeypatch.setattr(ScriptedAsyncSession, "start_async_result", start_async_result)
+    monkeypatch.setattr(ScriptedAsyncSession, "stop_result", stop_result)
+    monkeypatch.setattr(ScriptedAsyncSession, "stop_raises", stop_raises)
     monkeypatch.setattr(ScriptedAsyncSession, "instances", [])
     monkeypatch.setattr(blpapi, "Session", ScriptedAsyncSession)
 
@@ -3587,7 +3596,10 @@ def test_process_intra_tick_selects_tick_handler_and_returns_prices(
         }
     )
     _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [tick_msg])])
-    prices = asyncio.run(process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"]))
+    prices, stop_confirmed = asyncio.run(
+        process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"])
+    )
+    assert stop_confirmed is True
     assert prices == [
         {
             "ticker": "ACB",
@@ -3621,7 +3633,10 @@ def test_process_intra_bar_selects_bar_handler_and_returns_prices(
         }
     )
     _reset_async_session(monkeypatch, [ScriptedEvent(blpapi.Event.RESPONSE, [bar_msg])])
-    prices = asyncio.run(process_intra(blpapi.SessionOptions(), "bar", "ACB", "TRADE"))
+    prices, stop_confirmed = asyncio.run(
+        process_intra(blpapi.SessionOptions(), "bar", "ACB", "TRADE")
+    )
+    assert stop_confirmed is True
     assert prices == [
         {
             "ticker": "ACB",
@@ -3746,7 +3761,7 @@ def test_process_intra_response_error_returns_collected_prices_promptly(
             timeout=2,
         )
 
-    assert asyncio.run(run()) == []
+    assert asyncio.run(run()) == ([], True)
     assert ScriptedAsyncSession.instances[0].stop_calls == 1
 
 
@@ -3770,7 +3785,7 @@ def test_get_intraday_data_partial_failure_returns_successful_rows(
     ) -> Any:
         if ticker == "ACB":
             raise ConnectionError("session down")
-        return [{"row": 1}]
+        return ([{"row": 1}], True)
 
     monkeypatch.setattr(blp1_module, "process_intra", flaky_process_intra)
     api = _make_api(monkeypatch, ScriptedSession([]))
@@ -3789,7 +3804,7 @@ def test_get_intraday_data_fanout_bounded_to_two_live_sessions(
         state["peak"] = max(state["peak"], state["active"])
         await asyncio.sleep(0.05)
         state["active"] -= 1
-        return [{"ticker": ticker, "eventType": event_type}]
+        return ([{"ticker": ticker, "eventType": event_type}], True)
 
     monkeypatch.setattr(blp1_module, "process_intra", slow_process_intra)
     api = _make_api(monkeypatch, ScriptedSession([]))
@@ -3800,3 +3815,117 @@ def test_get_intraday_data_fanout_bounded_to_two_live_sessions(
         for ticker in ("ACB", "XYZ", "AAA")
         for event_type in ("TRADE", "BID")
     ]
+
+
+# --- 14.1 native stop-confirmation boundary ------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["tick", "bar"])
+@pytest.mark.parametrize("stop_mode", ["false", "raise"])
+def test_process_intra_unconfirmed_stop_preserves_success_and_reports_outcome(
+    monkeypatch: pytest.MonkeyPatch, kind: str, stop_mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # WHY (14.1): a stop that raises or returns False must not mask a
+    # successful fetch; the explicit outcome lets MCP admission quarantine
+    # the permit instead of reusing capacity whose session may still live.
+    tick_msg = ScriptedMessage(
+        payload={
+            "tickData": {
+                "tickData": [
+                    TickItem(
+                        {
+                            "time": "2024-01-01T09:00:00",
+                            "type": "TRADE",
+                            "value": 10.5,
+                            "size": 100,
+                        }
+                    )
+                ]
+            }
+        }
+    )
+    bar_msg = ScriptedMessage(
+        payload={
+            "barData": {
+                "barTickData": [
+                    {
+                        "time": "2024-01-01T09:00:00",
+                        "open": 10.0,
+                        "high": 11.0,
+                        "low": 9.0,
+                        "close": 10.5,
+                        "numEvents": 3,
+                        "volume": 300,
+                    }
+                ]
+            }
+        }
+    )
+    if kind == "tick":
+        events: list[ScriptedEvent] = [ScriptedEvent(blpapi.Event.RESPONSE, [tick_msg])]
+        event_arg: Union[str, list[str]] = ["TRADE"]
+    else:
+        events = [ScriptedEvent(blpapi.Event.RESPONSE, [bar_msg])]
+        event_arg = "TRADE"
+    _reset_async_session(
+        monkeypatch,
+        events,
+        stop_result=stop_mode != "false",
+        stop_raises=RuntimeError("stop boom") if stop_mode == "raise" else None,
+    )
+    with caplog.at_level(logging.ERROR, logger="async_handler"):
+        prices, stop_confirmed = asyncio.run(
+            process_intra(blpapi.SessionOptions(), kind, "ACB", event_arg)
+        )
+    assert stop_confirmed is False
+    assert prices
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+    assert "stop" in caplog.text.lower()
+
+
+def test_process_intra_unconfirmed_stop_does_not_mask_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (14.1): the original outcome wins; an unconfirmed stop rides on
+    # the raised error (stop_confirmed=False) so admission can quarantine.
+    _reset_async_session(
+        monkeypatch,
+        [
+            ScriptedEvent(
+                blpapi.Event.SESSION_STATUS,
+                [ScriptedMessage(message_type="SessionStartupFailure")],
+            )
+        ],
+        stop_raises=RuntimeError("stop boom"),
+    )
+    with pytest.raises(ConnectionError, match="SessionStartupFailure") as excinfo:
+        asyncio.run(process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"]))
+    assert getattr(excinfo.value, "stop_confirmed", True) is False
+    assert "stop boom" not in str(excinfo.value)
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+def test_process_intra_cancellation_with_unconfirmed_stop_marks_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # WHY (14.1): cancellation must propagate unchanged; the unconfirmed
+    # stop is attached for admission quarantine, never replacing it.
+    _reset_async_session(monkeypatch, [], stop_result=False)
+
+    async def run() -> BaseException:
+        task = asyncio.create_task(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], timeout=60.0)
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+        except BaseException as exc:
+            return exc
+        raise AssertionError("cancelled task must raise")
+
+    with caplog.at_level(logging.ERROR, logger="async_handler"):
+        err = asyncio.run(run())
+    assert isinstance(err, asyncio.CancelledError)
+    assert getattr(err, "stop_confirmed", True) is False
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1

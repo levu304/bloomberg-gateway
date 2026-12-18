@@ -54,6 +54,10 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 - **WHEN** an intraday tool receives an unrecognized or blank `tz`, or a supplied `start_datetime` or `end_datetime` that does not parse as `YYYY-MM-DDTHH:MM:SS`
 - **THEN** it returns a validation tool error naming the invalid parameter without constructing a transient session or sending a Bloomberg request, even if only one datetime was supplied
 
+#### Scenario: Reversed intraday window rejected before session construction
+- **WHEN** an MCP intraday tool or Flask intraday route receives two valid explicit timestamps and `end_datetime` precedes `start_datetime`
+- **THEN** it rejects the request as a validation error naming `end_datetime` before acquiring intraday capacity, constructing a transient session, or sending a Bloomberg request
+
 #### Scenario: Valid input proceeds
 
 - **WHEN** a client calls a tool with parameters within all bounds
@@ -160,7 +164,7 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 
 ### Requirement: Bounded, cleanup-safe intraday execution
 
-Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap live native intraday sessions at two across concurrent bar and tick calls, including fan-out. Excess requests SHALL wait for cleanup before creating a session. Cleanup SHALL run on success, error, and cancellation without masking data or the original classified error. If all requests in a call fail, the tool SHALL return a connection tool error.
+Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap live native intraday sessions at two across bar and tick calls, including fan-out. Unconfirmed shutdown SHALL consume capacity until restart. Excess requests SHALL wait if capacity can return, or fail with a connection error otherwise. Cleanup SHALL run on success, error, and cancellation without masking the original outcome. If every request fails, the tool SHALL return a connection error.
 
 #### Scenario: Intraday concurrency bounded
 
@@ -186,6 +190,12 @@ Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap 
 
 - **WHEN** an intraday call fails and transient cleanup also raises
 - **THEN** the client receives the original classified tool error
+
+#### Scenario: Native shutdown cannot be confirmed
+
+- **WHEN** native shutdown raises or otherwise cannot be confirmed
+- **THEN** the server logs the cleanup failure, does not reuse that permit, and admits work only against remaining capacity
+- **AND** if both permits are quarantined, queued and subsequent native work fail with a connection error without creating a session
 
 #### Scenario: All intraday requests fail
 

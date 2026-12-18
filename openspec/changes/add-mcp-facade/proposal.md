@@ -16,6 +16,8 @@ LLM clients speak MCP, not this gateway's Flask GET routes, so Bloomberg data is
 - Runtime settings documented in `Bloomberg_API/.env.example`: MCP host, port, API key, and markdown caps. No transport selector. Existing `ENV` resolution and session-pool defaults unchanged.
 - Explicitly deferred (raises a follow-up change, not a silent omission): tier-2 upstream tools needing new `ApiBB` handlers or services (`//blp/tasvc` technical analysis, `//blp/instruments` security search, BEQS screening/dynamic screening, estimates/ownership/supply-chain detail, economic/earnings calendars), response caching, and circuit breaker.
 
+- PR #84 review follow-up: retain MCP native intraday capacity when shutdown is unconfirmed, and reject reversed explicit intraday windows in MCP and Flask through shared validation.
+
 ## Capabilities
 
 ### New Capabilities

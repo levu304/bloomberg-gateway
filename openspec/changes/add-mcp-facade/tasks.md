@@ -109,3 +109,10 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 13.1 Add a regression test with overlapping MCP bar and tick calls, multiple tickers, and multiple bar event types. Instrument native session creation and cleanup; assert peak live sessions is at most two and queued work waits until cleanup completes.
 - [x] 13.2 Share one two-permit native-session limiter across both MCP intraday tools. Acquire before native creation and release after cleanup. Preserve the existing tool-call gate and Flask behavior.
 - [x] 13.3 Verify failed and cancelled requests do not strand permits or free them before cleanup. Run existing intraday success, partial-failure, all-failure, and Flask regression checks.
+
+## 14. PR #84 Review Follow-up
+
+- [x] 14.1 Add regressions at the native session boundary for a throwing or unconfirmed stop, including cancellation. Assert no reuse of quarantined capacity, continued work with one healthy permit, and connection errors for queued and new work after both permits are quarantined. Assert confirmed cleanup restores capacity.
+- [x] 14.2 Propagate cleanup outcomes to MCP admission control, preserve original request outcomes, and document restart as the recovery for quarantined capacity. Preserve the Flask session-limit policy.
+- [x] 14.3 Reject reversed explicit windows in the shared validator. Test MCP and REST bars and ticks for validation before native work. Cover equal timestamps and one-sided defaults to preserve existing behavior.
+- [x] 14.4 Run targeted MCP and Flask regressions and strict OpenSpec validation before review.

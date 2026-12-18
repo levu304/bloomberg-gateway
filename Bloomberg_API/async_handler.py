@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import time
 from datetime import datetime, timedelta
@@ -10,6 +11,8 @@ from overrides import proc_elms
 from pytz import timezone
 
 nest_asyncio.apply()
+
+logger = logging.getLogger(__name__)
 
 
 class IntradayBarEventHandler(object):
@@ -295,7 +298,15 @@ async def process_intra(
     eventType: Union[str, list[str]] = "TRADE",
     timeout: float = 60.0,
     **kwargs: Any,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch one intraday series on a transient native session.
+
+    Returns ``(prices, stop_confirmed)``. Cleanup runs on every path and
+    never replaces the fetch outcome: a stop that raises or returns false
+    is logged and reported as ``stop_confirmed=False`` (attached to a
+    raised fetch error as ``stop_confirmed``), so admission control can
+    quarantine capacity whose session may still be live until restart.
+    """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
@@ -325,6 +336,27 @@ async def process_intra(
             await asyncio.sleep(0)
         if handler.error is not None:
             raise ConnectionError(f"{handler.error} for {ticker}")
-        return handler.get_price()
-    finally:
-        session.stop()
+        result: Optional[list[dict[str, Any]]] = handler.get_price()
+    except BaseException as exc:
+        outcome: Optional[BaseException] = exc
+        result = None
+    else:
+        outcome = None
+    try:
+        stopped = session.stop()
+    except Exception:
+        logger.exception("Failed to stop intraday session for %s", ticker)
+        stopped = False
+    if not stopped:
+        logger.error(
+            "Intraday session stop could not be confirmed for %s: stop() returned %r",
+            ticker,
+            stopped,
+        )
+    if outcome is not None:
+        try:
+            setattr(outcome, "stop_confirmed", bool(stopped))
+        except Exception:
+            pass
+        raise outcome
+    return cast(list[dict[str, Any]], result), bool(stopped)

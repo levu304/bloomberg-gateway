@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any, NoReturn, Optional, Union, cast
+from typing import Any, NoReturn, Optional, Protocol, Union, cast
 
 import blpapi
 import pandas as pd
@@ -20,6 +20,23 @@ if utils.resolve_env(config) == "production":
     blpHost = "host.docker.internal"
 
 logger = logging.getLogger(__name__)
+
+
+class NativeSessionLimiter(Protocol):
+    """Admission surface ``get_intraday_data`` needs from a session limiter.
+
+    ``asyncio.Semaphore`` satisfies the acquire/release side; the shared
+    MCP limiter (``mcp_tools.NativeSessionLimiter``) additionally
+    quarantines unconfirmed-stop permits via ``quarantine``.
+    """
+
+    async def acquire(self) -> Any:
+        """Wait for one permit."""
+        ...
+
+    def release(self) -> Any:
+        """Return one permit to circulation."""
+        ...
 
 
 class BloombergApi(object):
@@ -719,7 +736,7 @@ class BloombergApi(object):
         data_type: str,
         tickers: Any,
         eventTypes: Union[str, list[str]],
-        session_limiter: Optional[asyncio.Semaphore] = None,
+        session_limiter: Optional[NativeSessionLimiter] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -753,12 +770,38 @@ class BloombergApi(object):
         limiter = session_limiter if session_limiter is not None else asyncio.Semaphore(2)
 
         async def _bounded(ticker: str, event_type: Union[str, list[str]]) -> list[dict[str, Any]]:
-            # `async with` spans process_intra, whose finally stops the native
-            # session before returning, so the permit frees only after cleanup.
-            async with limiter:
-                return await process_intra(
+            # Awaited acquire (not `async with`) so the explicit cleanup
+            # outcome can decide the permit: release on confirmed stop,
+            # quarantine on unconfirmed stop. process_intra stops the
+            # native session before returning, so the outcome is known
+            # before any permit changes hands. Plain semaphores (the
+            # per-call Flask bound) have no quarantine hook and always
+            # release. Admission failure (all permits quarantined) raises
+            # ConnectionError before any session is created.
+            await limiter.acquire()
+            try:
+                prices, stop_confirmed = await process_intra(
                     self.sessionOptions, data_type, ticker, event_type, **kwargs
                 )
+            except BaseException as exc:
+                if getattr(exc, "stop_confirmed", True):
+                    limiter.release()
+                else:
+                    quarantine = getattr(limiter, "quarantine", None)
+                    if callable(quarantine):
+                        quarantine()
+                    else:
+                        limiter.release()
+                raise
+            if stop_confirmed:
+                limiter.release()
+            else:
+                quarantine = getattr(limiter, "quarantine", None)
+                if callable(quarantine):
+                    quarantine()
+                else:
+                    limiter.release()
+            return prices
 
         if data_type == "tick":
             tasks = [_bounded(ticker, eventTypes) for ticker in tickers]
@@ -1030,7 +1073,7 @@ class ApiBB(BloombergApi):
         self,
         tickers: Union[str, list[str]],
         eventTypes: Union[str, list[str]],
-        session_limiter: Optional[asyncio.Semaphore] = None,
+        session_limiter: Optional[NativeSessionLimiter] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -1065,7 +1108,7 @@ class ApiBB(BloombergApi):
         self,
         tickers: Union[str, list[str]],
         eventTypes: Union[str, list[str]],
-        session_limiter: Optional[asyncio.Semaphore] = None,
+        session_limiter: Optional[NativeSessionLimiter] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """

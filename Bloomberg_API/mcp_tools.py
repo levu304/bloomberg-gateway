@@ -44,33 +44,125 @@ INTRADAY_CONCURRENCY_LIMIT = 2
 
 logger = logging.getLogger(__name__)
 
-# One semaphore per event loop per role: a module-level Semaphore would bind
-# to the first loop that waits on it and break when reused under a different
-# loop. The two roles are deliberately distinct objects: the tool-call gate
-# bounds admitted transient ApiBB constructions, while the native-session
-# limiter bounds live process_intra sessions inside each admitted call.
-# Sharing one object would deadlock (gate holds both permits, workers wait).
+# One semaphore/limiter per event loop per role: a module-level object would
+# bind to the first loop that waits on it and break when reused under a
+# different loop. The two roles are deliberately distinct objects: the
+# tool-call gate bounds admitted transient ApiBB constructions, while the
+# native-session limiter bounds live process_intra sessions inside each
+# admitted call. Sharing one object would deadlock (gate holds both
+# permits, workers wait).
 _intraday_semaphore: Optional[asyncio.Semaphore] = None
 _intraday_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
-_native_session_semaphore: Optional[asyncio.Semaphore] = None
-_native_session_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+_native_session_limiter: Optional["NativeSessionLimiter"] = None
+_native_session_limiter_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-def _native_session_slot() -> asyncio.Semaphore:
+class NativeSessionLimiter:
+    """Shared two-permit limiter on live native intraday sessions.
+
+    Owned by the MCP server (one per event loop, shared by the bar and
+    tick handlers, passed through ``ApiBB.get_bar_data`` /
+    ``get_tick_data`` to the fan-out in
+    ``BloombergApi.get_intraday_data``): each worker acquires before
+    ``process_intra`` creates a native session and returns the permit
+    only after confirmed cleanup. An unconfirmed stop quarantines the
+    permit — its native session may still be live — until process
+    restart, mirroring the session pool's stop-confirmation policy.
+    Quarantine wakes waiters with a connection error when no healthy
+    permit remains; new work then fails fast without creating a session.
+    """
+
+    def __init__(self, permits: int = INTRADAY_CONCURRENCY_LIMIT) -> None:
+        self._permits = permits
+        self._available = permits
+        self._quarantined = 0
+        self._waiters: list[asyncio.Future[None]] = []
+
+    @property
+    def quarantined_count(self) -> int:
+        """Permits held by unconfirmed stops until restart."""
+        return self._quarantined
+
+    async def acquire(self) -> None:
+        """Take one healthy permit, waiting while capacity can return.
+
+        Raises ConnectionError immediately when every permit is
+        quarantined, and wakes with the same error if the last healthy
+        permit is quarantined while this caller waits.
+        """
+        if self._available == 0 and self._quarantined >= self._permits:
+            raise ConnectionError(
+                "intraday native session capacity quarantined after unconfirmed stop; "
+                "restart required to recover capacity"
+            )
+        while self._available == 0:
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            except BaseException:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)
+                raise
+            if self._available == 0 and self._quarantined >= self._permits:
+                raise ConnectionError(
+                    "intraday native session capacity quarantined after unconfirmed stop; "
+                    "restart required to recover capacity"
+                )
+        self._available -= 1
+
+    def release(self) -> None:
+        """Return one confirmed-cleanup permit and wake one waiter."""
+        self._available += 1
+        self._wake_one()
+
+    def quarantine(self) -> None:
+        """Hold one permit out of circulation until restart; log and wake.
+
+        Mirrors the session pool: an unconfirmed stop leaves a possibly
+        live session, so the permit never returns in this process.
+        Waiters wake only when no healthy permit can ever return (all
+        quarantined); otherwise they keep waiting on remaining capacity.
+        """
+        self._quarantined += 1
+        logger.error(
+            "Intraday native session permit quarantined after unconfirmed stop; "
+            "restart required to recover capacity"
+        )
+        if self._quarantined >= self._permits:
+            self._wake_all()
+
+    def _wake_one(self) -> None:
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(None)
+                return
+
+    def _wake_all(self) -> None:
+        waiters, self._waiters = self._waiters, []
+        for fut in waiters:
+            if not fut.done():
+                fut.set_result(None)
+
+
+def _native_session_slot() -> NativeSessionLimiter:
     """Shared two-permit limiter on live native intraday sessions.
 
     One limiter per event loop, shared by the bar and tick handlers and
     passed through ``ApiBB.get_bar_data``/``get_tick_data`` to the fan-out
     in ``BloombergApi.get_intraday_data``: each worker acquires before
     ``process_intra`` creates a native session and releases after its
-    cleanup. So overlapping calls cap at two live sessions in total.
+    confirmed cleanup (``quarantine`` on unconfirmed stop). So
+    overlapping calls cap at two live confirmed-plus-quarantined
+    sessions in total.
     """
-    global _native_session_semaphore, _native_session_semaphore_loop
+    global _native_session_limiter, _native_session_limiter_loop
     loop = asyncio.get_running_loop()
-    if _native_session_semaphore is None or _native_session_semaphore_loop is not loop:
-        _native_session_semaphore = asyncio.Semaphore(INTRADAY_CONCURRENCY_LIMIT)
-        _native_session_semaphore_loop = loop
-    return _native_session_semaphore
+    if _native_session_limiter is None or _native_session_limiter_loop is not loop:
+        _native_session_limiter = NativeSessionLimiter(INTRADAY_CONCURRENCY_LIMIT)
+        _native_session_limiter_loop = loop
+    return _native_session_limiter
 
 
 def _intraday_slot() -> asyncio.Semaphore:

@@ -372,6 +372,39 @@ def test_get_bar_range_over_30_days_rejected_within_accepted(
     assert CountingApiBB.calls == ["get_bar_data"]
 
 
+@pytest.mark.parametrize("route", ["/getBar", "/getTick"])
+def test_intraday_reversed_window_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    # WHY (14.3): reversed explicit windows reject through the shared
+    # validator naming end_datetime, before any native session work.
+    counted = _counting_client(monkeypatch)
+    response = counted.get(
+        f"{route}?tickers=ACB&eventTypes=TRADE"
+        "&start_datetime=2024-01-02T00:00:00&end_datetime=2024-01-01T00:00:00"
+    )
+    assert response.status_code == 400
+    assert "end_datetime" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+@pytest.mark.parametrize("route", ["/getBar", "/getTick"])
+def test_intraday_equal_and_one_sided_windows_accepted(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    # WHY (14.3): only explicit reversed windows reject; equal timestamps
+    # and one-sided defaults keep existing behavior.
+    counted = _counting_client(monkeypatch)
+    for suffix in (
+        "&start_datetime=2024-01-01T00:00:00&end_datetime=2024-01-01T00:00:00",
+        "&start_datetime=2024-01-02T00:00:00",
+        "&end_datetime=2024-01-01T00:00:00",
+    ):
+        response = counted.get(f"{route}?tickers=ACB&eventTypes=TRADE{suffix}")
+        assert response.status_code == 200, suffix
+    assert len(CountingApiBB.calls) == 3
+
+
 def test_route_value_error_is_returned_as_json_string(
     client: FlaskClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

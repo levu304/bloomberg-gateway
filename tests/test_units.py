@@ -231,6 +231,21 @@ def test_validate_intraday_window_range_bound() -> None:
     overrides.validate_intraday_window({"end_datetime": "2024-01-31T00:00:00"})
 
 
+def test_validate_intraday_window_reversed_explicit_window_rejected() -> None:
+    # WHY (14.3): end before start is invalid input, not an empty result;
+    # naming end_datetime lets both entrypoints reject before session work.
+    # Equal timestamps and one-sided windows keep existing behavior.
+    with pytest.raises(ValueError, match="end_datetime"):
+        overrides.validate_intraday_window(
+            {"start_datetime": "2024-01-02T00:00:00", "end_datetime": "2024-01-01T00:00:00"}
+        )
+    overrides.validate_intraday_window(
+        {"start_datetime": "2024-01-01T00:00:00", "end_datetime": "2024-01-01T00:00:00"}
+    )
+    overrides.validate_intraday_window({"start_datetime": "2024-01-02T00:00:00"})
+    overrides.validate_intraday_window({"end_datetime": "2024-01-01T00:00:00"})
+
+
 def test_validate_intraday_window_tz_must_resolve() -> None:
     # WHY: downstream tz resolution raises UnknownTimeZoneError; reject blank
     # and unknown names as validation naming tz before any session (12.3).

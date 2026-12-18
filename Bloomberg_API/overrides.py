@@ -107,6 +107,11 @@ MAX_EVENT_TYPES = 10
 MAX_DURATION_SECONDS = 2592000
 MAX_INTERVAL_MINUTES = 1440
 MAX_RANGE_DAYS = 30
+# String length caps (shared by Flask routes and MCP tools): list elements
+# and override values are short tokens; free-text parameters may be longer.
+MAX_LIST_ELEMENT_CHARS = 256
+MAX_OVERRIDE_VALUE_CHARS = 256
+MAX_FREE_TEXT_CHARS = 4096
 
 _ELEMENT_KEYS: frozenset[str] = frozenset(ELEM_KEYS) | frozenset(ELEM_KEYS.values())
 REFDATA_ALLOWED_KEYS: frozenset[str] = _ELEMENT_KEYS | frozenset(PRSV_COLS) | {"DVD_Start_Dt"}
@@ -127,6 +132,8 @@ def _validate_list(values: Sequence[str], name: str, cap: int, *, required: bool
         raise ValueError(f"{name}: at most {cap} allowed, got {len(values)}")
     if any(not value.strip() for value in values):
         raise ValueError(f"{name}: values must not be blank")
+    if any(len(value) > MAX_LIST_ELEMENT_CHARS for value in values):
+        raise ValueError(f"{name}: elements at most {MAX_LIST_ELEMENT_CHARS} characters allowed")
 
 
 def validate_tickers(tickers: Sequence[str]) -> None:
@@ -175,6 +182,23 @@ def validate_refdata_keys(keys: Iterable[str]) -> None:
 def validate_intraday_keys(keys: Iterable[str]) -> None:
     """Raise ValueError naming the first key outside the intraday allowlist."""
     _validate_keys(keys, INTRADAY_ALLOWED_KEYS)
+
+
+def validate_text_param(value: Any, name: str) -> None:
+    """Raise ValueError naming ``name`` when a free-text value is over-length.
+
+    Non-string values (including ``None`` for missing Flask query params)
+    pass: required/blank rules stay with the caller or pydantic model.
+    """
+    if isinstance(value, str) and len(value) > MAX_FREE_TEXT_CHARS:
+        raise ValueError(f"{name}: at most {MAX_FREE_TEXT_CHARS} characters allowed")
+
+
+def validate_override_values(overrides: Mapping[str, Any]) -> None:
+    """Raise ValueError naming the override key when a string value is over-length."""
+    for key, value in overrides.items():
+        if isinstance(value, str) and len(value) > MAX_OVERRIDE_VALUE_CHARS:
+            raise ValueError(f"{key}: at most {MAX_OVERRIDE_VALUE_CHARS} characters allowed")
 
 
 def parse_int_param(value: Any, name: str) -> int:

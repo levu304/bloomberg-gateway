@@ -202,6 +202,44 @@ def test_get_field_oversized_fields_rejected_before_upstream(
     assert CountingApiBB.calls == []
 
 
+def test_get_field_overlength_ticker_element_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?tickers={'x' * 257}&fields=PX_LAST")
+    assert response.status_code == 400
+    assert "tickers" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_field_overlength_override_value_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getField?tickers=ACB&fields=PX_LAST&Currency={'x' * 257}")
+    assert response.status_code == 400
+    assert "Currency" in str(response.get_json())
+    assert CountingApiBB.calls == []
+
+
+def test_get_bql_overlength_expression_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getBQL?expression={'x' * 4097}")
+    assert "expression" in str(response.get_json())
+    assert CountingApiBB.instances == []
+
+
+def test_get_field_search_overlength_rejected_before_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _counting_client(monkeypatch)
+    response = counted.get(f"/getFieldSearch?search={'x' * 4097}")
+    assert "search" in str(response.get_json())
+    assert CountingApiBB.instances == []
+
+
 def test_get_tick_oversized_event_types_rejected_before_upstream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

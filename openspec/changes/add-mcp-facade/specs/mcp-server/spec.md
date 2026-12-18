@@ -26,7 +26,7 @@ The MCP server SHALL advertise exactly nine tools: `bloomberg_get_reference_data
 
 ### Requirement: Validation before any terminal request
 
-Tool parameters SHALL be validated before any Bloomberg request is sent, reusing the gateway's existing bounds: required, capped, and blank-free ticker, field, event-type, index, and field-id lists; allowed reference-data override keys; allowed intraday keys; positive integer intraday interval/duration within the existing window rules; and parseable historical start/end dates. Validation errors SHALL name the offending parameter.
+Tool parameters SHALL be validated before any Bloomberg request is sent, reusing the gateway's existing bounds: required, capped, blank-free, and length-capped ticker, field, event-type, index, and field-id lists; length-capped free-text parameters (BQL expression, search, override values); allowed override and intraday keys; positive integer interval/duration within the window rules; and parseable historical dates. Validation errors SHALL name the offending parameter.
 
 #### Scenario: Invalid input rejected without upstream call
 
@@ -45,6 +45,10 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 #### Scenario: Field-id errors name field_ids
 - **WHEN** `bloomberg_get_field_info` is called with an oversized or blank-containing `field_ids` list
 - **THEN** the call fails with a validation tool error naming `field_ids` and no pool lease is acquired
+
+#### Scenario: Oversized string rejected
+- **WHEN** a client calls a tool with an over-length list element, an over-length BQL `expression` or field-search `search`, or an over-length override value
+- **THEN** the call fails with a validation tool error naming the offending parameter, no pool lease is acquired, and no Bloomberg request is sent
 
 #### Scenario: Valid input proceeds
 
@@ -68,7 +72,7 @@ Synchronous tools SHALL obtain a Bloomberg session through the session pool and 
 
 ### Requirement: Structured JSON output by default
 
-Tool results SHALL default to structured JSON carrying the data rows unchanged. A client MAY request markdown formatting per call; markdown SHALL present the same rows as a table. Format caps SHALL resolve from the same merged runtime configuration (`.env.development` file plus environment) used for host, port, and API-key settings at startup. Markdown header names SHALL escape pipes and newlines exactly like cell values.
+Tool results SHALL default to structured JSON carrying the data rows unchanged. A client MAY request markdown formatting per call; markdown SHALL present the same rows as a table, with columns derived only from displayed rows. Format caps SHALL resolve from the same merged runtime configuration (`.env.development` plus environment) used for host, port, and API-key settings. Markdown header names SHALL escape pipes and newlines like cell values.
 
 #### Scenario: Default JSON returns rows unchanged
 
@@ -80,9 +84,14 @@ Tool results SHALL default to structured JSON carrying the data rows unchanged. 
 - **WHEN** a client requests markdown formatting for a result
 - **THEN** the result is a markdown table of the same rows
 
+#### Scenario: Columns from displayed rows only
+
+- **WHEN** a markdown result is truncated and omitted rows carry keys absent from the displayed rows
+- **THEN** the table header contains only columns of the displayed rows
+
 ### Requirement: Visible truncation in formatted output
 
-Formatted output SHALL be capped at a configured row and character limit. When truncation occurs, the result SHALL state that it was truncated and give the untruncated total; truncation SHALL NOT occur silently. The stated shown-row count SHALL equal the number of data rows actually present in the returned content, including when the character cap triggers truncation. Final output including header and notice SHALL NOT exceed the limit.
+Formatted output SHALL be capped at a configured row and character limit, and final output including header and notice SHALL NOT exceed the limit. When truncation occurs, output SHALL state it was truncated with the untruncated total and a shown-row count equal to the rows actually present; truncation SHALL NOT be silent. The complete notice SHALL never be cut: rows are omitted before the header. A character cap below the documented safe floor SHALL fall back to the default.
 
 #### Scenario: Large result truncated visibly
 
@@ -103,9 +112,17 @@ Formatted output SHALL be capped at a configured row and character limit. When t
 - **WHEN** markdown output is truncated by the character cap
 - **THEN** the returned content length does not exceed the configured character limit, counting header and truncation notice
 
+#### Scenario: Tiny cap keeps complete notice
+- **WHEN** a result is truncated and the configured character cap cannot fit any data row alongside header and notice
+- **THEN** the returned content contains the complete truncation notice with the total row count and a shown count equal to the data rows present, and its length does not exceed the configured cap
+
+#### Scenario: Sub-floor character cap falls back
+- **WHEN** `MCP_MAX_CHARS` is configured below the documented safe floor
+- **THEN** the default character cap applies
+
 ### Requirement: Structured tool errors
 
-Failures SHALL be returned as tool errors distinguishing validation, connection/pool, and upstream failures. Error text SHALL NOT be returned as data. Upstream failure strings from any called operation (including index-member lookup) SHALL surface as connection/upstream tool errors, never as data or unclassified exceptions. A field-search service-open failure SHALL surface the same way, never as an empty success. Malformed or empty index-member results SHALL surface the same way.
+Failures SHALL be returned as tool errors distinguishing validation, connection/pool, and upstream failures; error text SHALL NOT be returned as data. Upstream failure strings, field-search service-open failures, and malformed or empty index-member results SHALL surface as connection/upstream tool errors, never as data or unclassified exceptions. Unexpected handler or operation exceptions SHALL surface as generic classified tool errors, details logged server-side only.
 
 #### Scenario: Validation error shape
 
@@ -129,14 +146,23 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 - **WHEN** `bloomberg_search_fields` cannot open the `//blp/apiflds` service
 - **THEN** the tool error identifies a connection/upstream failure and contains no data rows, instead of an empty successful result
 
+#### Scenario: Unexpected exception classified
+- **WHEN** a handler or called operation raises an exception other than a validation or connection error
+- **THEN** the tool returns a connection/upstream tool error with a generic message and no data rows, and the traceback is logged server-side
+
 ### Requirement: Bounded, cleanup-safe intraday execution
 
-Intraday tools SHALL run through transient `ApiBB` instances with concurrent execution bounded to two transient sessions; calls beyond the bound SHALL wait rather than construct additional sessions. Transient cleanup SHALL run on success and error paths, and a cleanup failure SHALL NOT mask returned data or the original classified error. When every per-ticker/per-event intraday request fails, the tool SHALL return a connection tool error, never an empty successful result.
+Intraday tools SHALL run through transient `ApiBB` instances with live transient native sessions bounded to two, including per-ticker and per-event fan-out within one call; excess work SHALL wait rather than construct additional sessions. Cleanup SHALL run on success and error paths and SHALL NOT mask data or the original classified error. When every per-request intraday call fails, the tool SHALL return a connection tool error.
 
 #### Scenario: Intraday concurrency bounded
 
 - **WHEN** more intraday tool calls run concurrently than the bound
 - **THEN** no more than two transient sessions exist at once and excess calls wait
+
+#### Scenario: Intra-call fan-out bounded
+
+- **WHEN** one intraday call requests multiple tickers and multiple event types
+- **THEN** no more than two transient native sessions exist at once and excess per-request work waits
 
 #### Scenario: Cleanup failure does not mask success
 
@@ -174,7 +200,7 @@ The server SHALL serve MCP exclusively over streamable-http on the configured ho
 
 ### Requirement: HTTP bind safety and authentication
 
-The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and SHALL refuse startup otherwise. When a key is set, requests without a valid Bearer token SHALL be rejected with a `WWW-Authenticate: Bearer` header. Token comparison SHALL be byte-safe: malformed or non-ASCII values SHALL be rejected as unauthenticated, never as server errors. Non-loopback startup SHALL log a plaintext warning. Loopback binds SHALL enable DNS-rebinding protection matching the bind host.
+The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and refuse startup otherwise. With a key set, requests without a valid Bearer token, or with more than one `Authorization` header, SHALL be rejected unauthenticated with `WWW-Authenticate: Bearer`; token comparison SHALL be byte-safe. Non-loopback startup SHALL warn plaintext. Loopback classification SHALL normalize case and bracketed IPv6, and loopback binds SHALL enable DNS-rebinding protection.
 
 #### Scenario: Non-loopback bind without key refused
 
@@ -189,6 +215,14 @@ The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and
 #### Scenario: Malformed bearer token rejected
 - **WHEN** an HTTP request carries a malformed or non-ASCII `Authorization` value while a key is set
 - **THEN** the request is rejected as unauthenticated and no tool is executed
+
+#### Scenario: Duplicate Authorization rejected
+- **WHEN** an API key is set and a request carries two `Authorization` headers, one of them valid
+- **THEN** the request is rejected as unauthenticated and no tool is executed
+
+#### Scenario: Loopback host variants protected
+- **WHEN** `MCP_HOST` is a loopback variant such as `LOCALHOST` or `[::1]`
+- **THEN** it is treated as loopback for the API-key startup rule and receives DNS-rebinding protection matching the bind host
 
 #### Scenario: Loopback without key allowed
 

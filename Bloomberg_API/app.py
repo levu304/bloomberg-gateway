@@ -10,7 +10,9 @@ from overrides import (
     validate_fields,
     validate_intraday_keys,
     validate_intraday_window,
+    validate_override_values,
     validate_refdata_keys,
+    validate_text_param,
     validate_tickers,
 )
 
@@ -51,9 +53,11 @@ session_pool = create_session_pool(config, _create_pooled_api)
 
 @app.route("/getFieldSearch", methods=["GET"])
 def field_search() -> Response:
+    search = request.args.get("search", type=str)
     try:
+        validate_text_param(search, "search")
         with session_pool.acquire() as api:
-            data = api.field_search(request.args.get("search", type=str))
+            data = api.field_search(search)
         return jsonify(data)
     except ValueError as e:
         return jsonify(str(e))
@@ -86,6 +90,7 @@ def get_field_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
+        validate_override_values(optional_params)
         with session_pool.acquire() as api:
             data = api.get_field_data(tickers=tickers, flds=fields, **optional_params)
         return jsonify(data)
@@ -110,6 +115,7 @@ def get_bulk_data() -> Union[Response, tuple[Response, int]]:
         validate_tickers(tickers)
         validate_fields(fields)
         validate_refdata_keys(optional_params.keys())
+        validate_override_values(optional_params)
         with session_pool.acquire() as api:
             data = api.get_bulk_data(tickers=tickers, flds=fields, **optional_params)
         return jsonify(data)
@@ -397,6 +403,7 @@ async def get_stock_info() -> Response:
 def get_bql() -> Response:
     expression = request.args.get("expression", type=str)
     try:
+        validate_text_param(expression, "expression")
         with session_pool.acquire() as api:
             data = api.get_bql_data(expression)
         return jsonify(data)

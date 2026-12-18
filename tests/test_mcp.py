@@ -169,6 +169,22 @@ def test_field_info_empty_ids_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
         api.field_info([])
 
 
+def test_field_info_malformed_request_construction_raises_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = ScriptedSession([])
+    service = session.getService("//blp/apiflds")
+
+    def boom(request_type: str) -> Any:
+        raise RuntimeError("malformed element secret")
+
+    service.createRequest = boom  # type: ignore[method-assign]
+    api = _make_api(monkeypatch, session)
+    with pytest.raises(ConnectionError, match="Failed to retrieve field info"):
+        api.field_info(["NAME"])
+    assert api.invalidated is True
+
+
 # --- 3.x/4.x mcp_tools handlers, formatter, error mapping ---------------------
 
 import asyncio  # noqa: E402
@@ -538,6 +554,37 @@ def test_oversized_indices_rejected_without_call() -> None:
     assert pool.acquire_count == 0
 
 
+def test_string_length_caps_rejected_without_call() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*tickers"):
+        get_reference_data(pool, ReferenceDataInput(tickers=["x" * 257], fields=["PX_LAST"]))
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*expression"):
+        run_bql(pool, BqlInput(expression="x" * 4097))
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*search"):
+        search_fields(pool, SearchFieldsInput(search="x" * 4097))
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*Currency"):
+        get_reference_data(
+            pool,
+            ReferenceDataInput(
+                tickers=["AAA"], fields=["PX_LAST"], overrides={"Currency": "x" * 257}
+            ),
+        )
+    assert api.calls == []
+    assert pool.acquire_count == 0
+
+
 def test_historical_invalid_date_rejected_without_call() -> None:
     api, pool = _fake()
     with pytest.raises(ToolError, match=r"validation.*start_date"):
@@ -799,6 +846,40 @@ def test_resolve_format_caps_fallbacks() -> None:
     assert resolve_format_caps({"MCP_MAX_ROWS": "5", "MCP_MAX_CHARS": "500"}) == (5, 500)
 
 
+def test_resolve_format_caps_subfloor_chars_falls_back() -> None:
+    for cap in ("10", "30", "45", "127"):
+        assert resolve_format_caps({"MCP_MAX_CHARS": cap}) == (100, 20000)
+    assert resolve_format_caps({"MCP_MAX_CHARS": "128"}) == (100, 128)
+
+
+def test_formatter_tiny_cap_keeps_complete_notice_and_drops_header() -> None:
+    rows = [{"n": "x" * 50} for _ in range(20)]
+    out = format_result(rows, "markdown", 100, 100)
+    assert isinstance(out, str)
+    assert out == "Truncated: showing 0 of 20 rows."
+    assert len(out) <= 100
+
+
+def test_formatter_subfloor_caps_resolve_to_default_and_keep_notice() -> None:
+    for cap in (10, 30, 45):
+        _rows_cap, resolved_chars = resolve_format_caps({"MCP_MAX_CHARS": str(cap)})
+        out = format_result(
+            [{"n": "x" * 21000} for _ in range(20)], "markdown", 100, resolved_chars
+        )
+        assert isinstance(out, str)
+        assert len(out) <= resolved_chars
+        assert "Truncated: showing 0 of 20 rows." in out
+
+
+def test_formatter_columns_derive_only_from_displayed_rows() -> None:
+    rows = [{"a": 1}, {"a": 2}, {"a": 3, "omitted_only": 9}]
+    out = format_result(rows, "markdown", 2, 20000)
+    assert isinstance(out, str)
+    assert out.splitlines()[0] == "| a |"
+    assert "omitted_only" not in out
+    assert "showing 2 of 3 rows" in out
+
+
 def test_error_classification_value_connection_upstream() -> None:
     api, pool = _fake()
     api.error = ValueError("fields: at least 1 required")
@@ -814,6 +895,41 @@ def test_error_classification_value_connection_upstream() -> None:
     api3.string_result = "Failed to open //blp/refdata"
     with pytest.raises(ToolError, match=r"upstream.*Failed to open //blp/refdata"):
         get_reference_data(pool3, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+
+
+def test_sync_unexpected_exception_classified_generic_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    api, pool = _fake()
+    api.error = RuntimeError("secret internal detail")
+    with caplog.at_level(logging.ERROR, logger="mcp_tools"):
+        with pytest.raises(ToolError, match=r"connection error: upstream operation failed") as exc:
+            get_reference_data(pool, ReferenceDataInput(tickers=["AAA"], fields=["PX_LAST"]))
+    assert "secret internal detail" not in str(exc.value)
+    assert "secret internal detail" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_intraday_unexpected_exception_classified_generic_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    api, _pool = _fake()
+    api.error = RuntimeError("secret internal detail")
+    with caplog.at_level(logging.ERROR, logger="mcp_tools"):
+        with pytest.raises(ToolError, match=r"connection error: upstream operation failed") as exc:
+            asyncio.run(
+                get_intraday_bars(
+                    IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                    api_factory=lambda: api,
+                )
+            )
+    assert "secret internal detail" not in str(exc.value)
+    assert "secret internal detail" in caplog.text
+    assert api.closed is True
 
 
 def test_pool_exhausted_is_connection_error_without_call() -> None:
@@ -944,6 +1060,52 @@ def test_bearer_middleware_blocks_and_passes() -> None:
     ok = client.get("/mcp", headers={"Authorization": "Bearer secret"})
     assert ok.status_code == 200 and ok.text == "ok"
     assert reached == ["/mcp"]
+
+
+def test_bearer_middleware_rejects_duplicate_authorization_both_orders() -> None:
+    reached: list[str] = []
+
+    async def fake_app(scope: Any, receive: Any, send: Any) -> None:
+        reached.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def call_with(headers: list[tuple[bytes, bytes]]) -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b""}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope = {"type": "http", "path": "/mcp", "headers": headers}
+        await BearerAuthMiddleware(fake_app, "secret")(scope, receive, send)
+        return sent
+
+    valid_first = [(b"authorization", b"Bearer secret"), (b"authorization", b"Bearer wrong")]
+    valid_second = [(b"authorization", b"Bearer wrong"), (b"authorization", b"Bearer secret")]
+    for headers in (valid_first, valid_second):
+        sent = asyncio.run(call_with(headers))
+        assert sent[0]["status"] == 401
+        assert (b"www-authenticate", b"Bearer") in sent[0]["headers"]
+    assert reached == []
+
+
+def test_loopback_host_variants_normalized() -> None:
+    from mcp_server import _loopback_transport_security, is_loopback_host
+
+    for host in ("LOCALHOST", "[::1]", " localhost ", "::1", "127.0.0.2"):
+        assert is_loopback_host(host)
+        ensure_http_bind_allowed(host, "")
+    assert not is_loopback_host("0.0.0.0")
+    ipv6 = _loopback_transport_security("[::1]")
+    assert ipv6 is not None
+    assert ipv6.allowed_hosts == ["[::1]", "[::1]:*"]
+    assert ipv6.allowed_origins == ["http://[::1]", "http://[::1]:*"]
+    named = _loopback_transport_security("LOCALHOST")
+    assert named is not None
+    assert named.allowed_hosts == ["localhost", "localhost:*"]
 
 
 def _mcp_init_payload() -> dict[str, Any]:

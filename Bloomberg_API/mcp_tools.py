@@ -23,7 +23,9 @@ from overrides import (
     validate_indices,
     validate_intraday_keys,
     validate_intraday_window,
+    validate_override_values,
     validate_refdata_keys,
+    validate_text_param,
     validate_tickers,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,6 +37,9 @@ ToolOutput = Union[list[Any], dict[str, Any], str]
 UPSTREAM_FAILURE_PREFIX = "Failed to open //blp/"
 DEFAULT_MAX_ROWS = 100
 DEFAULT_MAX_CHARS = 20000
+# Safe floor for MCP_MAX_CHARS: above the longest complete truncation
+# notice, so a complete notice fits even when no row (or header) fits.
+MIN_MAX_CHARS = 128
 INTRADAY_CONCURRENCY_LIMIT = 2
 
 logger = logging.getLogger(__name__)
@@ -149,7 +154,7 @@ def resolve_format_caps(config: Mapping[str, Any]) -> tuple[int, int]:
         raw_chars = config.get("MCP_MAX_CHARS")
         if not isinstance(raw_chars, bool):
             parsed_chars = int(str(raw_chars).strip())
-            if parsed_chars > 0:
+            if parsed_chars >= MIN_MAX_CHARS:
                 max_chars = parsed_chars
     except (TypeError, ValueError):
         pass
@@ -183,33 +188,39 @@ def format_result(
     rows = _rows_of(data)
     if not rows:
         return "(no rows)"
-    columns: list[str] = []
-    for row in rows:
-        for key in row:
-            if key not in columns:
-                columns.append(key)
-    lines = [
-        "| " + " | ".join(_cell(col) for col in columns) + " |",
-        "| " + " | ".join("---" for _ in columns) + " |",
-    ]
-    text = "\n".join(lines)
-    included = 0
-    for row in rows[:max_rows]:
-        line = "| " + " | ".join(_cell(row.get(col)) for col in columns) + " |"
-        # Reserve the truncation notice inside the cap so the final output
-        # (header + rows + notice) never exceeds max_chars.
-        notice = (
-            f"\n\nTruncated: showing {included + 1} of {len(rows)} rows."
-            if included + 1 < len(rows)
-            else ""
-        )
-        if len(text) + 1 + len(line) + len(notice) > max_chars:
-            break
-        text += "\n" + line
-        included += 1
-    if included < len(rows):
-        text += f"\n\nTruncated: showing {included} of {len(rows)} rows."
-    return text[:max_chars]
+    total = len(rows)
+
+    def _render(shown: int) -> str:
+        # Columns derive only from displayed rows; with no displayed rows
+        # the header is dropped and only the complete notice remains.
+        displayed = rows[:shown]
+        columns: list[str] = []
+        for row in displayed:
+            for key in row:
+                if key not in columns:
+                    columns.append(key)
+        lines: list[str] = []
+        if displayed:
+            lines.append("| " + " | ".join(_cell(col) for col in columns) + " |")
+            lines.append("| " + " | ".join("---" for _ in columns) + " |")
+            lines.extend(
+                "| " + " | ".join(_cell(row.get(col)) for col in columns) + " |"
+                for row in displayed
+            )
+        text = "\n".join(lines)
+        if shown < total:
+            notice = f"Truncated: showing {shown} of {total} rows."
+            text = f"{text}\n\n{notice}" if text else notice
+        return text
+
+    # Largest shown count whose complete output (header + rows + notice)
+    # fits the cap; the notice is never sliced. Caps below MIN_MAX_CHARS
+    # are rejected by resolve_format_caps, so the notice-only render fits.
+    for shown in range(max(0, min(total, max_rows)), -1, -1):
+        text = _render(shown)
+        if len(text) <= max_chars:
+            return text
+    return _render(0)
 
 
 # --- error classification / execution helpers ---------------------------------
@@ -229,6 +240,24 @@ def _finish(
     return format_result(data, response_format, max_rows, max_chars)
 
 
+def _finish_classified(
+    data: Any, response_format: ResponseFormat, config: Optional[Mapping[str, Any]] = None
+) -> ToolOutput:
+    """``_finish`` with catch-all classification: unexpected formatting errors
+    surface as a generic connection tool error, traceback logged server-side."""
+    try:
+        return _finish(data, response_format, config)
+    except ToolError:
+        raise
+    except ValueError as e:
+        raise ToolError(f"validation error: {e}") from e
+    except ConnectionError as e:
+        raise ToolError(f"connection error: {e}") from e
+    except Exception:
+        logger.exception("Unexpected error formatting MCP tool result")
+        raise ToolError("connection error: upstream operation failed") from None
+
+
 def _execute_sync(
     pool: PoolLike,
     validate: Callable[[], None],
@@ -240,11 +269,16 @@ def _execute_sync(
         validate()
         with pool.acquire() as api:
             data = call(api)
+    except ToolError:
+        raise
     except ValueError as e:
         raise ToolError(f"validation error: {e}") from e
     except ConnectionError as e:
         raise ToolError(f"connection error: {e}") from e
-    return _finish(data, response_format, config)
+    except Exception:
+        logger.exception("Unexpected error in MCP sync tool handler")
+        raise ToolError("connection error: upstream operation failed") from None
+    return _finish_classified(data, response_format, config)
 
 
 # --- sync handlers ------------------------------------------------------------
@@ -257,6 +291,7 @@ def get_reference_data(
         validate_tickers(inp.tickers)
         validate_fields(inp.fields)
         validate_refdata_keys(inp.overrides.keys())
+        validate_override_values(inp.overrides)
 
     return _execute_sync(
         pool,
@@ -301,6 +336,7 @@ def get_bulk_data(
         validate_tickers(inp.tickers)
         validate_fields(inp.fields)
         validate_refdata_keys(inp.overrides.keys())
+        validate_override_values(inp.overrides)
 
     return _execute_sync(
         pool,
@@ -314,9 +350,12 @@ def get_bulk_data(
 def run_bql(
     pool: PoolLike, inp: BqlInput, config: Optional[Mapping[str, Any]] = None
 ) -> ToolOutput:
+    def validate() -> None:
+        validate_text_param(inp.expression, "expression")
+
     return _execute_sync(
         pool,
-        lambda: None,
+        validate,
         lambda api: api.get_bql_data(inp.expression),
         inp.response_format,
         config,
@@ -326,8 +365,11 @@ def run_bql(
 def search_fields(
     pool: PoolLike, inp: SearchFieldsInput, config: Optional[Mapping[str, Any]] = None
 ) -> ToolOutput:
+    def validate() -> None:
+        validate_text_param(inp.search, "search")
+
     return _execute_sync(
-        pool, lambda: None, lambda api: api.field_search(inp.search), inp.response_format, config
+        pool, validate, lambda api: api.field_search(inp.search), inp.response_format, config
     )
 
 
@@ -356,11 +398,16 @@ def get_universe(
         if inp.fields:
             with pool.acquire() as api:
                 data = api.get_field_data(tickers=members, flds=inp.fields)
+    except ToolError:
+        raise
     except ValueError as e:
         raise ToolError(f"validation error: {e}") from e
     except ConnectionError as e:
         raise ToolError(f"connection error: {e}") from e
-    return _finish(data, inp.response_format, config)
+    except Exception:
+        logger.exception("Unexpected error in MCP universe tool handler")
+        raise ToolError("connection error: upstream operation failed") from None
+    return _finish_classified(data, inp.response_format, config)
 
 
 # --- intraday handlers ----------------------------------------------------------
@@ -386,24 +433,34 @@ async def _intraday(
             params["duration"] = parse_int_param(params["duration"], "duration")
     except ValueError as e:
         raise ToolError(f"validation error: {e}") from e
+    except Exception:
+        logger.exception("Unexpected error validating MCP intraday tool input")
+        raise ToolError("connection error: upstream operation failed") from None
     if api_factory is None:
         from blp1 import ApiBB
 
         api_factory = ApiBB
     async with _intraday_slot():
-        api = api_factory()
+        api: Any = None
         try:
+            api = api_factory()
             data = await call(api)
+        except ToolError:
+            raise
         except ValueError as e:
             raise ToolError(f"validation error: {e}") from e
         except ConnectionError as e:
             raise ToolError(f"connection error: {e}") from e
+        except Exception:
+            logger.exception("Unexpected error in MCP intraday tool handler")
+            raise ToolError("connection error: upstream operation failed") from None
         finally:
-            try:
-                api.close()
-            except Exception:
-                logger.exception("Failed to close transient intraday session")
-    return _finish(data, response_format, config)
+            if api is not None:
+                try:
+                    api.close()
+                except Exception:
+                    logger.exception("Failed to close transient intraday session")
+    return _finish_classified(data, response_format, config)
 
 
 def _present(params: Mapping[str, Any]) -> dict[str, Any]:

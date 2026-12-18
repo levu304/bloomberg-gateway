@@ -370,12 +370,6 @@ class BloombergApi(object):
         if not self._open_service("//blp/apiflds"):
             return "Failed to open //blp/apiflds"
 
-        svc = self.session.getService("//blp/apiflds")
-        request = svc.createRequest("FieldInfoRequest")
-        for field_id in field_ids:
-            request.append(blpapi.Name("id"), field_id)
-        request.set(blpapi.Name("returnFieldDocumentation"), True)
-
         rows: list[dict[str, Any]] = []
 
         def _consume_field_info_event(ev: Any) -> int:
@@ -429,6 +423,11 @@ class BloombergApi(object):
             return parsed
 
         try:
+            svc = self.session.getService("//blp/apiflds")
+            request = svc.createRequest("FieldInfoRequest")
+            for field_id in field_ids:
+                request.append(blpapi.Name("id"), field_id)
+            request.set(blpapi.Name("returnFieldDocumentation"), True)
             self.session.sendRequest(request)
             self._consume_bounded_events(_consume_field_info_event, "Field info request")
         except ConnectionError as e:
@@ -747,17 +746,20 @@ class BloombergApi(object):
             tickers = [tickers]
         if isinstance(eventTypes, str):
             eventTypes = [eventTypes]
+        # Bound live native sessions per call: one fan-out (tickers x event
+        # types) never holds more than two process_intra sessions at once.
+        semaphore = asyncio.Semaphore(2)
+
+        async def _bounded(ticker: str, event_type: Union[str, list[str]]) -> list[dict[str, Any]]:
+            async with semaphore:
+                return await process_intra(
+                    self.sessionOptions, data_type, ticker, event_type, **kwargs
+                )
+
         if data_type == "tick":
-            tasks = [
-                process_intra(self.sessionOptions, data_type, ticker, eventTypes, **kwargs)
-                for ticker in tickers
-            ]
+            tasks = [_bounded(ticker, eventTypes) for ticker in tickers]
         else:
-            tasks = [
-                process_intra(self.sessionOptions, data_type, ticker, eventType, **kwargs)
-                for ticker in tickers
-                for eventType in eventTypes
-            ]
+            tasks = [_bounded(ticker, eventType) for ticker in tickers for eventType in eventTypes]
         prices = await asyncio.gather(*tasks, return_exceptions=True)
         # Log and filter out exceptions, keep successful lists
         safe_results: list[Any] = []

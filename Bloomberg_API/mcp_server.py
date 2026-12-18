@@ -67,11 +67,20 @@ def resolve_api_key(cfg: Mapping[str, Any]) -> str:
     return str(cfg.get("MCP_API_KEY") or "").strip()
 
 
+def _normalize_host(host: str) -> str:
+    """Strip whitespace, lowercase, and unwrap bracketed IPv6 (``[::1]``)."""
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1].strip()
+    return normalized
+
+
 def is_loopback_host(host: str) -> bool:
-    if host in LOOPBACK_HOSTS:
+    normalized = _normalize_host(host)
+    if normalized in LOOPBACK_HOSTS:
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(normalized).is_loopback
     except ValueError:
         return False
 
@@ -110,10 +119,12 @@ class BearerAuthMiddleware:
         if scope.get("type") != "http" or not self.api_key:
             await self.app(scope, receive, send)
             return
-        headers = {bytes(k): bytes(v) for k, v in scope.get("headers", [])}
-        auth = headers.get(b"authorization", b"")
+        auth_values = [
+            bytes(v) for k, v in scope.get("headers", []) if bytes(k).lower() == b"authorization"
+        ]
+        auth = auth_values[0] if len(auth_values) == 1 else b""
         token = auth[7:] if auth.lower().startswith(b"bearer ") else b""
-        if not secrets.compare_digest(token, self.api_key.encode()):
+        if len(auth_values) != 1 or not secrets.compare_digest(token, self.api_key.encode()):
             body = b'{"error":"unauthorized"}'
             await send(
                 {
@@ -311,7 +322,8 @@ def _loopback_transport_security(host: str) -> Optional[TransportSecuritySetting
     """
     if not is_loopback_host(host):
         return None
-    bare = f"[{host}]" if ":" in host else host
+    normalized = _normalize_host(host)
+    bare = f"[{normalized}]" if ":" in normalized else normalized
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[bare, f"{bare}:*"],

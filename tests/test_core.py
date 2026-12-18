@@ -3771,3 +3771,28 @@ def test_get_intraday_data_partial_failure_returns_successful_rows(
     monkeypatch.setattr(blp1_module, "process_intra", flaky_process_intra)
     api = _make_api(monkeypatch, ScriptedSession([]))
     assert asyncio.run(api.get_intraday_data("tick", ["ACB", "XYZ"], ["TRADE"])) == [[{"row": 1}]]
+
+
+def test_get_intraday_data_fanout_bounded_to_two_live_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state: dict[str, int] = {"active": 0, "peak": 0}
+
+    async def slow_process_intra(
+        _options: Any, _data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+    ) -> Any:
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        await asyncio.sleep(0.05)
+        state["active"] -= 1
+        return [{"ticker": ticker, "eventType": event_type}]
+
+    monkeypatch.setattr(blp1_module, "process_intra", slow_process_intra)
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    results = asyncio.run(api.get_intraday_data("bar", ["ACB", "XYZ", "AAA"], ["TRADE", "BID"]))
+    assert state["peak"] == 2
+    assert results == [
+        [{"ticker": ticker, "eventType": event_type}]
+        for ticker in ("ACB", "XYZ", "AAA")
+        for event_type in ("TRADE", "BID")
+    ]

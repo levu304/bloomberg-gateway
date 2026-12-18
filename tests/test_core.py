@@ -433,8 +433,13 @@ class ScriptedAsyncSession:
 
     events_to_drive: ClassVar[list[ScriptedEvent]] = []
     start_async_result: ClassVar[bool] = True
+    start_async_raises: ClassVar[Optional[BaseException]] = None
     stop_result: ClassVar[bool] = True
     stop_raises: ClassVar[Optional[BaseException]] = None
+    # Sync (threading) gates: stop() now runs on a worker thread via
+    # asyncio.to_thread, so blocking must use threading primitives.
+    stop_gate: ClassVar[Optional[Any]] = None
+    stop_entered: ClassVar[Optional[Any]] = None
     started_event: ClassVar[Optional[asyncio.Event]] = None
     instances: ClassVar[list["ScriptedAsyncSession"]] = []
 
@@ -451,6 +456,9 @@ class ScriptedAsyncSession:
         started = type(self).started_event
         if started is not None:
             started.set()
+        start_error = type(self).start_async_raises
+        if start_error is not None:
+            raise start_error
         if not type(self).start_async_result:
             return False
         for event in type(self).events_to_drive:
@@ -459,6 +467,12 @@ class ScriptedAsyncSession:
 
     def stop(self) -> bool:
         self.stop_calls += 1
+        entered = type(self).stop_entered
+        if entered is not None:
+            entered.set()
+        gate = type(self).stop_gate
+        if gate is not None:
+            gate.wait(timeout=10)
         stop_error = type(self).stop_raises
         if stop_error is not None:
             raise stop_error
@@ -3572,9 +3586,15 @@ def _reset_async_session(
     stop_result: bool = True,
     stop_raises: Optional[BaseException] = None,
     started_event: Optional[asyncio.Event] = None,
+    start_async_raises: Optional[BaseException] = None,
+    stop_gate: Optional[Any] = None,
+    stop_entered: Optional[Any] = None,
 ) -> None:
     monkeypatch.setattr(ScriptedAsyncSession, "events_to_drive", events)
     monkeypatch.setattr(ScriptedAsyncSession, "start_async_result", start_async_result)
+    monkeypatch.setattr(ScriptedAsyncSession, "start_async_raises", start_async_raises)
+    monkeypatch.setattr(ScriptedAsyncSession, "stop_gate", stop_gate)
+    monkeypatch.setattr(ScriptedAsyncSession, "stop_entered", stop_entered)
     monkeypatch.setattr(ScriptedAsyncSession, "stop_result", stop_result)
     monkeypatch.setattr(ScriptedAsyncSession, "stop_raises", stop_raises)
     monkeypatch.setattr(ScriptedAsyncSession, "started_event", started_event)
@@ -3661,10 +3681,66 @@ def test_process_intra_bar_selects_bar_handler_and_returns_prices(
 def test_process_intra_start_async_false_raises_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # WHY (16.1): a constructed session that fails to start may still hold
+    # native resources, so startup failure (false or raise) gets exactly
+    # one stop attempt; the startup error is preserved and a confirmed
+    # stop reports stop_confirmed=True so admission can recover the permit.
+    outcome: dict[str, bool] = {}
     _reset_async_session(monkeypatch, [], start_async_result=False)
     with pytest.raises(ConnectionError, match="Failed to start async session"):
-        asyncio.run(process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"]))
-    assert ScriptedAsyncSession.instances[0].stop_calls == 0
+        asyncio.run(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], stop_outcome=outcome)
+        )
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+    assert outcome == {"stop_confirmed": True}
+
+
+@pytest.mark.parametrize("stop_mode", ["false", "raise"])
+def test_process_intra_start_async_false_unconfirmed_stop_is_reported(
+    monkeypatch: pytest.MonkeyPatch, stop_mode: str
+) -> None:
+    # WHY (16.1): unconfirmed stop after failed startup must quarantine
+    # the permit (session may still be live) without replacing the
+    # startup ConnectionError that tool error handling classifies.
+    outcome: dict[str, bool] = {}
+    _reset_async_session(
+        monkeypatch,
+        [],
+        start_async_result=False,
+        stop_result=stop_mode != "false",
+        stop_raises=RuntimeError("stop boom") if stop_mode == "raise" else None,
+    )
+    with pytest.raises(ConnectionError, match="Failed to start async session"):
+        asyncio.run(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], stop_outcome=outcome)
+        )
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+    assert outcome == {"stop_confirmed": False}
+
+
+@pytest.mark.parametrize("stop_mode", ["confirmed", "false", "raise"])
+def test_process_intra_start_async_raises_stops_once_and_preserves_startup_error(
+    monkeypatch: pytest.MonkeyPatch, stop_mode: str
+) -> None:
+    # WHY (16.1): a raising startAsync is the same startup failure as a
+    # false return — one stop attempt, original exception preserved,
+    # outcome holder decides permit recovery vs quarantine.
+    startup_error = RuntimeError("start boom")
+    expected = {"confirmed": True, "false": False, "raise": False}[stop_mode]
+    outcome: dict[str, bool] = {}
+    _reset_async_session(
+        monkeypatch,
+        [],
+        start_async_raises=startup_error,
+        stop_result=stop_mode != "false",
+        stop_raises=RuntimeError("stop boom") if stop_mode == "raise" else None,
+    )
+    with pytest.raises(RuntimeError, match="start boom"):
+        asyncio.run(
+            process_intra(blpapi.SessionOptions(), "tick", "ACB", ["TRADE"], stop_outcome=outcome)
+        )
+    assert ScriptedAsyncSession.instances[0].stop_calls == 1
+    assert outcome == {"stop_confirmed": expected}
 
 
 def test_process_intra_times_out_when_handler_never_reaches_response(

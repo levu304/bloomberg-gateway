@@ -2149,6 +2149,202 @@ def test_real_native_queued_cancellation_does_not_spend_capacity(
     assert asyncio.run(run()) == 4
 
 
+@pytest.mark.parametrize(
+    "start_mode,stop_mode",
+    [
+        ("false", "confirmed"),
+        ("false", "false"),
+        ("false", "raise"),
+        ("raise", "confirmed"),
+        ("raise", "false"),
+        ("raise", "raise"),
+    ],
+)
+def test_real_native_startup_failure_stops_once_and_settles_permit(
+    monkeypatch: pytest.MonkeyPatch, start_mode: str, stop_mode: str
+) -> None:
+    # WHY (16.1): through the real fan-out + native coroutine, a startup
+    # failure after construction gets one stop attempt; the startup
+    # failure surfaces as the tool connection error, confirmed stop
+    # restores both permits, unconfirmed stop quarantines exactly one.
+    _reset_native_limiter()
+    confirmed = stop_mode == "confirmed"
+
+    async def run() -> dict[str, Any]:
+        _reset_async_session(
+            monkeypatch,
+            [],
+            start_async_result=start_mode != "false",
+            start_async_raises=(RuntimeError("start boom") if start_mode == "raise" else None),
+            stop_result=stop_mode != "false",
+            stop_raises=RuntimeError("stop boom") if stop_mode == "raise" else None,
+        )
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(
+            monkeypatch,
+            [],
+            start_async_result=start_mode != "false",
+            start_async_raises=(RuntimeError("start boom") if start_mode == "raise" else None),
+            stop_result=stop_mode != "false",
+            stop_raises=RuntimeError("stop boom") if stop_mode == "raise" else None,
+        )
+
+        def factory() -> Any:
+            return api
+
+        with pytest.raises(ToolError, match=r"connection"):
+            await get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        assert len(ScriptedAsyncSession.instances) == 1
+        assert ScriptedAsyncSession.instances[0].stop_calls == 1
+        limiter = mcp_tools._native_session_slot()
+        assert limiter.quarantined_count == (0 if confirmed else 1)
+
+        # Healthy cleanup from here proves recovery vs quarantine: with
+        # recovery both permits run concurrently; quarantined, only one.
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_result", True)
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_raises", None)
+        monkeypatch.setattr(ScriptedAsyncSession, "start_async_result", True)
+        monkeypatch.setattr(ScriptedAsyncSession, "start_async_raises", None)
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        want = 3 if confirmed else 2
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= want)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(ScriptedAsyncSession.instances) == want
+        _release_native_session(1)
+        if confirmed:
+            _release_native_session(2)
+        else:
+            await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 3)
+            assert ScriptedAsyncSession.instances[1].stop_calls == 1
+            _release_native_session(2)
+        await asyncio.wait_for(asyncio.gather(bar_task, tick_task), timeout=2)
+        return {
+            "instances": len(ScriptedAsyncSession.instances),
+            "quarantined": limiter.quarantined_count,
+        }
+
+    state = asyncio.run(run())
+    assert state["instances"] == 3
+    assert state["quarantined"] == (0 if confirmed else 1)
+
+
+def test_real_native_slow_shutdown_does_not_stall_unrelated_or_settle_early_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (16.2): blocking stop() runs off the event loop, so an unrelated
+    # request completes while shutdown is pending. Cancelling the
+    # intraday call during shutdown (repeatedly) must not release its
+    # permit early or discard the outcome; settlement happens exactly
+    # once when cleanup finishes. Synchronization via threading gates,
+    # never elapsed sleeps.
+    import threading
+
+    _reset_native_limiter()
+
+    async def run() -> dict[str, Any]:
+        stop_gate = threading.Event()
+        stop_entered = threading.Event()
+        started = asyncio.Event()
+        _reset_async_session(
+            monkeypatch,
+            [],
+            stop_result=True,
+            started_event=started,
+            stop_gate=stop_gate,
+            stop_entered=stop_entered,
+        )
+        api = _real_native_api(monkeypatch)
+        _reset_async_session(
+            monkeypatch,
+            [],
+            stop_result=True,
+            started_event=started,
+            stop_gate=stop_gate,
+            stop_entered=stop_entered,
+        )
+
+        def factory() -> Any:
+            return api
+
+        doomed = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # Drive fetch to completion so process_intra enters stop().
+        _release_native_session(0)
+        # Wait (without blocking the loop) until stop() is held open.
+        while not stop_entered.is_set():
+            await asyncio.sleep(0)
+        limiter = mcp_tools._native_session_slot()
+        assert limiter.quarantined_count == 0
+
+        # Unrelated sync-style request on this loop completes while
+        # shutdown is still pending: the loop is not blocked by stop().
+        unrelated = asyncio.create_task(asyncio.sleep(0, result="ok"))
+        assert await asyncio.wait_for(unrelated, timeout=2) == "ok"
+        assert not doomed.done()
+
+        # Repeated cancellation during shutdown: permit stays held
+        # (no early release, no quarantine yet), cleanup task survives.
+        doomed.cancel()
+        doomed.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not doomed.done()
+        assert limiter.quarantined_count == 0
+        assert len(ScriptedAsyncSession.instances) == 1
+
+        # Let shutdown finish confirmed: original call settles exactly
+        # once (cancelled outcome preserved), capacity fully restored.
+        stop_gate.set()
+        await asyncio.gather(doomed, return_exceptions=True)
+        assert doomed.cancelled()
+        assert ScriptedAsyncSession.instances[0].stop_calls == 1
+        assert limiter.quarantined_count == 0
+
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_gate", None)
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_entered", None)
+        monkeypatch.setattr(ScriptedAsyncSession, "stop_result", True)
+        bar_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BBB"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        tick_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await _wait_for_condition(lambda: len(ScriptedAsyncSession.instances) >= 3)
+        assert len(ScriptedAsyncSession.instances) == 3
+        _release_native_session(1)
+        _release_native_session(2)
+        await asyncio.wait_for(asyncio.gather(bar_task, tick_task), timeout=2)
+        return {"instances": len(ScriptedAsyncSession.instances)}
+
+    assert asyncio.run(run()) == {"instances": 3}
+
+
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:
     api, pool = _fake()
     app = build_http_app(build_server(pool, host="[::1]"), "")

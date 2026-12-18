@@ -311,6 +311,16 @@ async def process_intra(
     on exception attributes surviving task or gather boundaries (on
     Python 3.10 a cancelled task hands its awaiter a fresh
     ``CancelledError`` without custom attributes).
+
+    Cleanup scope starts immediately after session construction: a
+    ``startAsync()`` that returns false or raises still gets one stop
+    attempt, and the startup failure stays the raised outcome. Blocking
+    ``stop()`` runs via ``asyncio.to_thread`` (verified thread-safe on
+    installed blpapi: wrapper calls the native stop and joins the
+    consumer thread from any thread) so a slow shutdown cannot stall
+    unrelated requests on the event loop. The cleanup task is shielded
+    and awaited to completion even under repeated cancellation; the
+    caller keeps its permit until the outcome is recorded.
     """
     stop_outcome = kwargs.pop("stop_outcome", None)
     if not math.isfinite(timeout) or timeout <= 0:
@@ -330,11 +340,13 @@ async def process_intra(
         )
     session = blpapi.Session(sessionOptions, handler.processEvent)
 
-    # Start Session
-    if not session.startAsync():
-        raise ConnectionError("Failed to start async session.")
-
+    result: Optional[list[dict[str, Any]]] = None
+    outcome: Optional[BaseException] = None
     try:
+        # Start Session. False/exception here still enters cleanup below:
+        # the constructed session may hold native resources.
+        if not session.startAsync():
+            raise ConnectionError("Failed to start async session.")
         deadline = time.monotonic() + timeout
         while not handler.bEnd:
             if time.monotonic() >= deadline:
@@ -342,23 +354,37 @@ async def process_intra(
             await asyncio.sleep(0)
         if handler.error is not None:
             raise ConnectionError(f"{handler.error} for {ticker}")
-        result: Optional[list[dict[str, Any]]] = handler.get_price()
+        result = handler.get_price()
     except BaseException as exc:
-        outcome: Optional[BaseException] = exc
+        outcome = exc
         result = None
-    else:
-        outcome = None
-    try:
-        stopped = session.stop()
-    except Exception:
-        logger.exception("Failed to stop intraday session for %s", ticker)
-        stopped = False
-    if not stopped:
-        logger.error(
-            "Intraday session stop could not be confirmed for %s: stop() returned %r",
-            ticker,
-            stopped,
-        )
+
+    async def _stop_once() -> bool:
+        try:
+            stopped = await asyncio.to_thread(session.stop)
+        except Exception:
+            logger.exception("Failed to stop intraday session for %s", ticker)
+            return False
+        if not stopped:
+            logger.error(
+                "Intraday session stop could not be confirmed for %s: stop() returned %r",
+                ticker,
+                stopped,
+            )
+        return bool(stopped)
+
+    # Shield cleanup and keep awaiting the same task under repeated
+    # cancellation: settling on cancellation alone would free capacity
+    # while the native session may still be live.
+    cleanup = asyncio.ensure_future(_stop_once())
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            if outcome is None:
+                outcome = asyncio.CancelledError()
+            continue
+    stopped = cleanup.result()
     if isinstance(stop_outcome, dict):
         stop_outcome["stop_confirmed"] = bool(stopped)
     if outcome is not None:

@@ -6,6 +6,8 @@ LLM clients speak MCP, not this gateway's Flask GET routes, so Bloomberg data is
 
 ## What Changes
 
+- PR #85 review follow-up: confirm native intraday shutdown after startup failure and keep MCP request handling responsive during shutdown. No new API or capability.
+
 - Add a new MCP server entrypoint in `Bloomberg_API` that registers tools delegating to the existing `ApiBB` methods through `session_pool` leases. No Flask route changes.
 - Tier-1 tool surface mirroring upstream tool names/semantics (not vendored code): `bloomberg_get_reference_data`, `bloomberg_get_historical_data`, `bloomberg_get_bulk_data`, `bloomberg_get_intraday_bars`, `bloomberg_get_intraday_ticks`, `bloomberg_run_bql`, `bloomberg_search_fields`, `bloomberg_get_field_info`, `bloomberg_get_universe`.
 - **BREAKING:** Transport is remote-only: the server serves MCP exclusively over `streamable-http` (no stdio), loopback by default, Bearer-key auth required for non-loopback bind. MCP clients connect by HTTP URL instead of launching a subprocess.

@@ -122,3 +122,10 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 15.1 Replace the cross-task cancellation attribute assertion with a regression through MCP fan-out and the real native coroutine, using a scripted native session. Cancel after native startup. Assert cancellation propagates, unconfirmed stop leaves only one usable permit across bars and ticks, and confirmed stop restores both permits. Assert queued cancellation does not spend capacity. Use synchronization signals rather than elapsed sleeps.
 - [x] 15.2 Report native cleanup outcome in worker-owned state and settle each acquired MCP permit once after cleanup. Do not rely on metadata surviving cancellation. Preserve original outcomes and Flask's per-call session-limit policy.
 - [x] 15.3 Run targeted cancellation, MCP, and Flask regressions on Python 3.10 and 3.11 and strict OpenSpec validation. Confirm both PR quality-gates matrix jobs pass before closing the follow-up.
+
+## 16. PR #85 OCR Delegate Review Follow-up
+
+- [x] 16.1 Add fake-session regressions for startup returning false or raising. Assert one stop attempt, preservation of the startup error, permit recovery on confirmed stop, and quarantine when stop returns false or raises. Update the existing test that expects no stop after startup returns false.
+- [x] 16.2 Add a regression that holds native shutdown open and verifies an unrelated MCP request completes. Cancel the intraday request during shutdown, including repeated cancellation, and verify the permit stays held until cleanup settles it exactly once. Use synchronization signals rather than elapsed sleeps.
+- [x] 16.3 Confirm native SDK shutdown can run on a worker thread. Extend cleanup scope to cover startup, offload shutdown, and preserve worker-owned outcome reporting, error mapping, and Flask's per-call admission policy.
+- [x] 16.4 Run targeted native lifecycle, MCP, and Flask regressions on Python 3.10 and 3.11. Run strict OpenSpec validation.

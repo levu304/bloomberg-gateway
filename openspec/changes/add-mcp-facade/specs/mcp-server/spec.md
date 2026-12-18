@@ -191,6 +191,18 @@ Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap 
 - **WHEN** an intraday call fails and transient cleanup also raises
 - **THEN** the client receives the original classified tool error
 
+After constructing a native intraday session, the server SHALL attempt shutdown even if startup fails. Shutdown SHALL NOT replace the original startup error or block unrelated MCP requests. The acquired permit SHALL remain held until shutdown outcome is known.
+
+#### Scenario: Native startup fails after construction
+- **WHEN** a constructed native session fails to start by returning false or raising
+- **THEN** the server attempts shutdown and preserves the startup failure for existing tool error handling
+- **AND** confirmed shutdown restores the permit, while unconfirmed shutdown quarantines it until process restart
+
+#### Scenario: Slow shutdown does not stall unrelated requests
+- **WHEN** native shutdown is pending and another MCP request does not depend on the held intraday permit
+- **THEN** that request can complete before shutdown returns
+- **AND** cancelling the intraday call during shutdown does not release its permit early or discard the shutdown outcome
+
 #### Scenario: Native shutdown cannot be confirmed
 
 - **WHEN** native shutdown raises or otherwise cannot be confirmed

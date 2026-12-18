@@ -163,6 +163,8 @@ def test_validate_event_types_at_cap_ok_over_cap_rejected() -> None:
     overrides.validate_event_types([])
     with pytest.raises(ValueError, match="eventTypes"):
         overrides.validate_event_types(["TRADE"] * (overrides.MAX_EVENT_TYPES + 1))
+    with pytest.raises(ValueError, match="eventTypes"):
+        overrides.validate_event_types([], required=True)
 
 
 def test_validate_refdata_keys_known_accepted_unknown_rejected() -> None:

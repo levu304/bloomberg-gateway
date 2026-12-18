@@ -37,6 +37,11 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 - **WHEN** a client calls a tool with a blank list element, an oversized index list, or an unparseable historical date
 - **THEN** the call fails with a validation tool error naming the offending parameter, no pool lease is acquired, and no Bloomberg request is sent
 
+#### Scenario: Empty event-type list rejected
+
+- **WHEN** an intraday tool is called with an empty `eventTypes` list
+- **THEN** the call fails with a validation tool error naming `eventTypes` and no transient session is constructed
+
 #### Scenario: Valid input proceeds
 
 - **WHEN** a client calls a tool with parameters within all bounds
@@ -114,7 +119,7 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 
 ### Requirement: Bounded, cleanup-safe intraday execution
 
-Intraday tools SHALL run through transient `ApiBB` instances with concurrent execution bounded to two transient sessions; calls beyond the bound SHALL wait rather than construct additional sessions. Transient cleanup SHALL run on success and error paths, and a cleanup failure SHALL NOT mask returned data or the original classified error.
+Intraday tools SHALL run through transient `ApiBB` instances with concurrent execution bounded to two transient sessions; calls beyond the bound SHALL wait rather than construct additional sessions. Transient cleanup SHALL run on success and error paths, and a cleanup failure SHALL NOT mask returned data or the original classified error. When every per-ticker/per-event intraday request fails, the tool SHALL return a connection tool error, never an empty successful result.
 
 #### Scenario: Intraday concurrency bounded
 
@@ -130,6 +135,16 @@ Intraday tools SHALL run through transient `ApiBB` instances with concurrent exe
 
 - **WHEN** an intraday call fails and transient cleanup also raises
 - **THEN** the client receives the original classified tool error
+
+#### Scenario: All intraday requests fail
+
+- **WHEN** every per-ticker intraday request in a call fails
+- **THEN** the tool error identifies a connection failure and contains no data rows
+
+#### Scenario: Partial intraday failure
+
+- **WHEN** some per-ticker intraday requests fail and others succeed
+- **THEN** rows from the successful requests are returned and each failure is logged
 
 ### Requirement: Remote-only streamable-http transport
 
@@ -180,7 +195,7 @@ The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and
 
 ### Requirement: MCP runtime settings documented with safe defaults
 
-All MCP settings (host, port, API key, format caps) SHALL be documented in `Bloomberg_API/.env.example` with their defaults. There SHALL be no transport-selection setting. Invalid or missing values SHALL fall back to the documented default without failing startup, except the non-loopback API-key rule above.
+All MCP settings (host, port, API key, format caps) SHALL be documented in `Bloomberg_API/.env.example` with their defaults. There SHALL be no transport-selection setting. Invalid or missing values SHALL fall back to the documented default without failing startup, except the non-loopback API-key rule above. Documentation SHALL recommend a long random `MCP_API_KEY` (at least 32 characters) and proxy rate-limiting of rejected authentication attempts.
 
 #### Scenario: Defaults documented
 

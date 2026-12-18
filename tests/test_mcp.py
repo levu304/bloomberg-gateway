@@ -418,6 +418,35 @@ def test_intraday_ticks_close_on_error_and_classify() -> None:
     assert api.closed is True
 
 
+def test_intraday_all_fail_connection_error_is_tool_error_not_empty_success() -> None:
+    api, _pool = _fake()
+    api.error = ConnectionError("session down")
+    with pytest.raises(ToolError, match=r"connection.*session down"):
+        asyncio.run(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]), api_factory=lambda: api
+            )
+        )
+    assert api.closed is True
+
+
+def test_intraday_empty_event_types_rejected_before_factory() -> None:
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    with pytest.raises(ToolError, match=r"validation.*eventTypes"):
+        asyncio.run(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=[]), api_factory=factory
+            )
+        )
+    assert built == []
+
+
 def test_intraday_concurrency_bounded_to_two_sessions() -> None:
     state: dict[str, Any] = {"active": 0, "peak": 0}
     built: list[Any] = []
@@ -897,6 +926,11 @@ def test_mcp_docs_are_remote_only_with_tls_guidance() -> None:
     assert "http://127.0.0.1:8080/mcp" in readme
     assert "TLS-terminating" in readme
     assert "TLS-terminating" in env_example
+    for doc in (readme, env_example):
+        assert "long random" in doc
+        assert "32 characters" in doc
+        assert "rate-limit" in doc
+        assert "rejected authentication" in doc
 
 
 def test_http_launch_handshake_lists_tier1_tools() -> None:

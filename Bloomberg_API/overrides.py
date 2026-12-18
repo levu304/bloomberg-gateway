@@ -144,9 +144,12 @@ def validate_fields(fields: Sequence[str]) -> None:
     _validate_list(fields, "fields", MAX_FIELDS, required=True)
 
 
-def validate_event_types(event_types: Sequence[str]) -> None:
-    """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied."""
-    _validate_list(event_types, "eventTypes", MAX_EVENT_TYPES, required=False)
+def validate_event_types(event_types: Sequence[str], *, required: bool = False) -> None:
+    """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied.
+
+    With ``required=True``, an empty list is also rejected.
+    """
+    _validate_list(event_types, "eventTypes", MAX_EVENT_TYPES, required=required)
 
 
 def _validate_keys(keys: Iterable[str], allowed: frozenset[str]) -> None:

@@ -3744,3 +3744,30 @@ def test_process_intra_response_error_returns_collected_prices_promptly(
 
     assert asyncio.run(run()) == []
     assert ScriptedAsyncSession.instances[0].stop_calls == 1
+
+
+def test_get_intraday_data_all_failures_raise_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing_process_intra(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("session down")
+
+    monkeypatch.setattr(blp1_module, "process_intra", failing_process_intra)
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    with pytest.raises(ConnectionError, match="session down"):
+        asyncio.run(api.get_intraday_data("tick", ["ACB", "XYZ"], ["TRADE"]))
+
+
+def test_get_intraday_data_partial_failure_returns_successful_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def flaky_process_intra(
+        _options: Any, _data_type: Any, ticker: Any, _event_types: Any, **_kwargs: Any
+    ) -> Any:
+        if ticker == "ACB":
+            raise ConnectionError("session down")
+        return [{"row": 1}]
+
+    monkeypatch.setattr(blp1_module, "process_intra", flaky_process_intra)
+    api = _make_api(monkeypatch, ScriptedSession([]))
+    assert asyncio.run(api.get_intraday_data("tick", ["ACB", "XYZ"], ["TRADE"])) == [[{"row": 1}]]

@@ -761,11 +761,16 @@ class BloombergApi(object):
         prices = await asyncio.gather(*tasks, return_exceptions=True)
         # Log and filter out exceptions, keep successful lists
         safe_results: list[Any] = []
+        first_failure: Optional[Exception] = None
         for result in prices:
             if isinstance(result, Exception):
+                if first_failure is None:
+                    first_failure = result
                 logger.exception("Error during intraday data fetch (async)", exc_info=result)
                 continue
             safe_results.append(result)
+        if prices and not safe_results and first_failure is not None:
+            raise ConnectionError(str(first_failure)) from first_failure
         return safe_results
 
     def get_market_data(

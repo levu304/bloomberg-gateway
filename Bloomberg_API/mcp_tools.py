@@ -369,7 +369,7 @@ async def _intraday(
 ) -> ToolOutput:
     try:
         validate_tickers(tickers)
-        validate_event_types(event_types)
+        validate_event_types(event_types, required=True)
         validate_intraday_keys(params.keys())
         validate_intraday_window(params)
         if "interval" in params:

@@ -154,7 +154,9 @@ Settings (`MCP_HOST`, `MCP_PORT`, `MCP_API_KEY`, `MCP_MAX_ROWS`,
 `MCP_MAX_CHARS`) and defaults are documented in
 `Bloomberg_API/.env.example`. Binding HTTP to a non-loopback host
 requires `MCP_API_KEY`; when a key is set, HTTP requests must carry
-`Authorization: Bearer <key>`. Non-loopback deployment also requires a
+`Authorization: Bearer <key>`. Use a long random `MCP_API_KEY` (at
+least 32 characters), and rate-limit repeated rejected authentication
+attempts at the TLS-terminating proxy. Non-loopback deployment also requires a
 TLS-terminating proxy in front of the server or a trusted private
 network: the server itself speaks plaintext HTTP, so credentials and
 data traverse it unencrypted. Tool results are structured JSON by

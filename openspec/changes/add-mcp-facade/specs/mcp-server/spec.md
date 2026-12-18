@@ -59,6 +59,12 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 - **WHEN** an intraday tool receives an unrecognized or blank `tz`, or a supplied `start_datetime` or `end_datetime` that does not parse as `YYYY-MM-DDTHH:MM:SS`
 - **THEN** it returns a validation tool error naming the invalid parameter without constructing a transient session or sending a Bloomberg request, even if only one datetime was supplied
 
+MCP intraday tools SHALL use the same normalized timezone name for validation, timestamp resolution, and native dispatch.
+
+#### Scenario: Whitespace around a valid timezone name
+- **WHEN** an MCP bar or tick call supplies a valid `tz` surrounded by whitespace
+- **THEN** it uses the trimmed name and behaves as if the client supplied that name without whitespace, including for windows with no explicit endpoints
+
 #### Scenario: Explicit MCP tick timestamps use the requested timezone
 - **WHEN** the tick tool receives one or both explicit timestamps
 - **THEN** the native request uses the instants represented by those wall-clock times in `tz`, defaulting to `Asia/Ho_Chi_Minh`, independent of the server timezone
@@ -220,6 +226,13 @@ After constructing a native intraday session, the server SHALL attempt shutdown 
 - **WHEN** native shutdown is pending and another MCP request does not depend on the held intraday permit
 - **THEN** that request can complete before shutdown returns
 - **AND** cancelling the intraday call during shutdown does not release its permit early or discard the shutdown outcome
+
+MCP native intraday shutdown SHALL NOT wait for synchronous tool worker capacity.
+
+#### Scenario: Synchronous tool workers are saturated
+- **WHEN** all synchronous tool workers are busy and an intraday request times out or is cancelled after constructing a native session
+- **THEN** shutdown starts without waiting for any synchronous worker to finish
+- **AND** the permit remains held until shutdown completes, then is restored on confirmed shutdown or quarantined otherwise
 
 #### Scenario: Native shutdown cannot be confirmed
 

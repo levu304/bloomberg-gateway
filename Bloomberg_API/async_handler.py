@@ -195,7 +195,7 @@ class IntradayTickEventHandler(object):
 
         def located(value: Optional[Any], resolved: Optional[datetime]) -> datetime:
             if resolved is not None:
-                return resolved  # type: ignore[return-value]
+                return resolved
             return datetime.strptime(cast(str, value), "%Y-%m-%dT%H:%M:%S").astimezone(
                 timezone(self.tz)
             )
@@ -326,14 +326,20 @@ async def process_intra(
     Cleanup scope starts immediately after session construction: a
     ``startAsync()`` that returns false or raises still gets one stop
     attempt, and the startup failure stays the raised outcome. Blocking
-    ``stop()`` runs via ``asyncio.to_thread`` (verified thread-safe on
+    ``stop()`` runs off the event loop (verified thread-safe on
     installed blpapi: wrapper calls the native stop and joins the
     consumer thread from any thread) so a slow shutdown cannot stall
-    unrelated requests on the event loop. The cleanup task is shielded
-    and awaited to completion even under repeated cancellation; the
-    caller keeps its permit until the outcome is recorded.
+    unrelated requests on the event loop. Callers may pass
+    ``stop_executor=`` to run the stop on a dedicated executor instead
+    of the loop default; the MCP server does (PR #88), so saturated
+    synchronous-tool workers cannot delay shutdown. Flask passes
+    nothing and keeps the default-executor path. The cleanup task is
+    shielded and awaited to completion even under repeated
+    cancellation; the caller keeps its permit until the outcome is
+    recorded.
     """
     stop_outcome = kwargs.pop("stop_outcome", None)
+    stop_executor = kwargs.pop("stop_executor", None)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     start_datetime = kwargs.pop("start_datetime", None)
@@ -380,7 +386,11 @@ async def process_intra(
 
     async def _stop_once() -> bool:
         try:
-            stopped = await asyncio.to_thread(session.stop)
+            if stop_executor is None:
+                stopped = await asyncio.to_thread(session.stop)
+            else:
+                loop = asyncio.get_running_loop()
+                stopped = await loop.run_in_executor(stop_executor, session.stop)
         except Exception:
             logger.exception("Failed to stop intraday session for %s", ticker)
             return False

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NoReturn, Optional, Protocol, Union, cast
 
 import blpapi
@@ -753,6 +754,7 @@ class BloombergApi(object):
         tickers: Any,
         eventTypes: Union[str, list[str]],
         session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -801,6 +803,12 @@ class BloombergApi(object):
             await limiter.acquire()
             stop_outcome: dict[str, bool] = {}
             prices: list[dict[str, Any]]
+            # Only forward a real executor: an explicit ``None`` would
+            # leak into ``**kwargs`` for callers (Flask, tests) that
+            # forward the intraday kwargs verbatim.
+            stop_kwargs: dict[str, Any] = (
+                {} if stop_executor is None else {"stop_executor": stop_executor}
+            )
             try:
                 prices, stop_confirmed = await process_intra(
                     self.sessionOptions,
@@ -808,6 +816,7 @@ class BloombergApi(object):
                     ticker,
                     event_type,
                     stop_outcome=stop_outcome,
+                    **stop_kwargs,
                     **kwargs,
                 )
             except BaseException:
@@ -1095,6 +1104,7 @@ class ApiBB(BloombergApi):
         tickers: Union[str, list[str]],
         eventTypes: Union[str, list[str]],
         session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -1113,11 +1123,13 @@ class ApiBB(BloombergApi):
             duration: time period of data (in seconds). If omitted, the request will
             default to 60 seconds
         """
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
             data_type="tick",
             tickers=tickers,
             eventTypes=eventTypes,
             session_limiter=session_limiter,
+            **stop_kw,
             **kwargs,
         )
         res: list[Any] = []
@@ -1130,6 +1142,7 @@ class ApiBB(BloombergApi):
         tickers: Union[str, list[str]],
         eventTypes: Union[str, list[str]],
         session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -1156,11 +1169,13 @@ class ApiBB(BloombergApi):
                 Case 3: `all` == `dvd|split` == adjust for all
                 Case 4: None == Bloomberg default OR use kwargs
         """
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
             data_type="bar",
             tickers=tickers,
             eventTypes=eventTypes,
             session_limiter=session_limiter,
+            **stop_kw,
             **kwargs,
         )
         res: list[Any] = []
@@ -1225,14 +1240,25 @@ class ApiBB(BloombergApi):
         return data
 
     async def get_tick_data_by_index(
-        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        indices: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="tick", tickers=members_list, eventTypes=eventTypes, **kwargs
+            data_type="tick",
+            tickers=members_list,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:
@@ -1240,14 +1266,25 @@ class ApiBB(BloombergApi):
         return res
 
     async def get_bar_data_by_index(
-        self, indices: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        indices: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[NativeSessionLimiter] = None,
+        stop_executor: Optional[ThreadPoolExecutor] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         if not indices:
             raise ValueError("Please provide index(es)!")
 
         members_list = self.getIndexMembers(indices)
+        stop_kw: dict[str, Any] = {} if stop_executor is None else {"stop_executor": stop_executor}
         data = await super().get_intraday_data(
-            data_type="bar", tickers=members_list, eventTypes=eventTypes, **kwargs
+            data_type="bar",
+            tickers=members_list,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **stop_kw,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:

@@ -12,7 +12,9 @@ import logging
 import os
 import secrets
 from collections.abc import Mapping
-from typing import Any, Optional
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional
 
 import mcp_tools
 import uvicorn
@@ -44,6 +46,10 @@ config: Mapping[str, Any] = {**dotenv_values(".env.development"), **os.environ}
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# PR #88 (19.3): dedicated native-shutdown workers. The two-permit
+# intraday admission limit bounds concurrent stops, so two workers
+# suffice — and synchronous tools keep the loop's default executor.
+STOP_EXECUTOR_WORKERS = 2
 
 
 def resolve_host(cfg: Mapping[str, Any]) -> str:
@@ -332,6 +338,24 @@ def _loopback_transport_security(host: str) -> Optional[TransportSecuritySetting
     )
 
 
+@asynccontextmanager
+async def _server_lifespan(server: FastMCP) -> AsyncIterator[None]:
+    """Own the dedicated stop executor for the server's lifetime.
+
+    Startup registers it with the intraday handlers; shutdown drains
+    it only after in-flight tool work has settled (the transport stops
+    accepting work first), so no queued native stop can need a worker.
+    """
+    executor = ThreadPoolExecutor(
+        max_workers=STOP_EXECUTOR_WORKERS, thread_name_prefix="mcp-native-stop"
+    )
+    mcp_tools._set_stop_executor(executor)
+    try:
+        yield
+    finally:
+        mcp_tools.shutdown_stop_executor()
+
+
 def build_server(pool: PoolLike, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> FastMCP:
     """Assemble FastMCP with exactly the nine tier-1 tools over ``pool``."""
     server = FastMCP(
@@ -339,6 +363,7 @@ def build_server(pool: PoolLike, host: str = DEFAULT_HOST, port: int = DEFAULT_P
         host=host,
         port=port,
         transport_security=_loopback_transport_security(host),
+        lifespan=_server_lifespan,
     )
     _register_sync_tools(server, pool)
     _register_intraday_tools(server)

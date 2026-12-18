@@ -2358,6 +2358,133 @@ def test_real_native_slow_shutdown_does_not_stall_unrelated_or_settle_early_on_c
     assert asyncio.run(run()) == {"instances": 3}
 
 
+# --- 19.3 PR #88 follow-up: shutdown isolated from saturated default workers --
+
+
+@pytest.mark.parametrize("stop_confirmed", [True, False])
+def test_saturated_default_executor_shutdown_is_isolated_and_permits_settle(
+    monkeypatch: pytest.MonkeyPatch, stop_confirmed: bool
+) -> None:
+    # WHY (19.3): synchronous MCP tools run on the loop's default
+    # executor; if every worker is busy, a native stop queued there
+    # cannot start until a sync tool finishes. The server-owned stop
+    # executor must start shutdown while both blockers are still held,
+    # hold the permit until the stop outcome is known, then restore it
+    # (confirmed) or quarantine it (unconfirmed). Deterministic:
+    # threading events/gates only, never elapsed sleeps.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    _reset_native_limiter()
+
+    async def run() -> dict[str, Any]:
+        from mcp_server import _server_lifespan
+
+        stop_gate = threading.Event()
+        stop_entered = threading.Event()
+        release_blockers = threading.Event()
+        blocker_entered = [threading.Event(), threading.Event()]
+
+        def _block(index: int) -> int:
+            blocker_entered[index].set()
+            release_blockers.wait(timeout=10)
+            return index
+
+        loop = asyncio.get_running_loop()
+        # Saturate this loop's default executor (the production sync-tool
+        # pool) with two blocking workers. nest_asyncio reuses loops
+        # across tests and 3.11 forbids restoring ``None``, so teardown
+        # must drain every queued future and only shut the executor
+        # down once the loop can no longer schedule on it — otherwise
+        # later tests fail with "cannot schedule new futures".
+        saturated = ThreadPoolExecutor(max_workers=2, thread_name_prefix="saturated-default")
+        previous_executor = getattr(loop, "_default_executor", None)
+        loop.set_default_executor(saturated)
+        blockers = [loop.run_in_executor(None, _block, index) for index in range(2)]
+        started = asyncio.Event()
+        try:
+            await _wait_for_condition(lambda: all(event.is_set() for event in blocker_entered))
+            _reset_async_session(
+                monkeypatch,
+                [],
+                stop_result=stop_confirmed,
+                started_event=started,
+                stop_gate=stop_gate,
+                stop_entered=stop_entered,
+            )
+            api = _real_native_api(monkeypatch)
+            _reset_async_session(
+                monkeypatch,
+                [],
+                stop_result=stop_confirmed,
+                started_event=started,
+                stop_gate=stop_gate,
+                stop_entered=stop_entered,
+            )
+
+            def factory() -> Any:
+                return api
+
+            _unused_api, pool = _fake()
+            server = build_server(pool)
+            async with _server_lifespan(server):
+                assert mcp_tools._current_stop_executor() is not None
+                limiter = mcp_tools._native_session_slot()
+                assert limiter._available == 2
+                doomed = asyncio.create_task(
+                    get_intraday_bars(
+                        IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                        api_factory=factory,
+                    )
+                )
+                await asyncio.wait_for(started.wait(), timeout=2)
+                doomed.cancel()
+                try:
+                    await _wait_for_condition(lambda: stop_entered.is_set(), timeout=2)
+                    # Shutdown started on server-owned capacity while every
+                    # default-executor worker is still blocked.
+                    assert not release_blockers.is_set()
+                    assert not any(blocker.done() for blocker in blockers)
+                    assert not doomed.done()
+                    assert limiter.quarantined_count == 0
+                    assert limiter._available == 1
+                finally:
+                    stop_gate.set()
+                    release_blockers.set()
+                    await asyncio.gather(doomed, return_exceptions=True)
+                assert doomed.cancelled()
+                assert ScriptedAsyncSession.instances[0].stop_calls == 1
+                assert limiter.quarantined_count == (0 if stop_confirmed else 1)
+                assert limiter._available == (2 if stop_confirmed else 1)
+                state = {
+                    "quarantined": limiter.quarantined_count,
+                    "available": limiter._available,
+                }
+            assert mcp_tools._current_stop_executor() is None
+            return state
+        finally:
+            release_blockers.set()
+            stop_gate.set()
+            await asyncio.gather(*blockers, return_exceptions=True)
+            # Restore the prior default executor BEFORE queueing any
+            # further work and WITHOUT shutting the saturated pool down
+            # yet: pending run_in_executor callbacks from finished
+            # coroutines may still be queued on this loop and would
+            # trip "cannot schedule new futures" if the pool died first.
+            # 3.11 rejects ``None``; where no pool existed before, keep
+            # the (now idle) executor installed and leave its shutdown
+            # to loop close / process exit.
+            if previous_executor is not None:
+                loop.set_default_executor(previous_executor)
+                saturated.shutdown(wait=True)
+
+    expected = {
+        "quarantined": 0 if stop_confirmed else 1,
+        "available": 2 if stop_confirmed else 1,
+    }
+    assert asyncio.run(run()) == expected
+
+
 # --- 17.x PR #86 follow-up: responseError rejection + worker cancellation ----
 
 
@@ -2775,6 +2902,80 @@ def test_reference_override_scalars_still_work(good_value: Any) -> None:
     )
     assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
     assert api.calls[0][1]["Currency"] == good_value
+
+
+@pytest.mark.parametrize("handler", [get_intraday_bars, get_intraday_ticks])
+@pytest.mark.parametrize(
+    "window",
+    [
+        {},
+        {"start_datetime": "2024-01-01T09:00:00"},
+        {"end_datetime": "2024-01-01T10:00:00"},
+        {
+            "start_datetime": "2024-01-01T09:00:00",
+            "end_datetime": "2024-01-01T10:00:00",
+        },
+    ],
+)
+def test_intraday_whitespace_padded_tz_normalized_before_dispatch(
+    handler: Any, window: dict[str, Any]
+) -> None:
+    # WHY (19.2): validation strips `tz` only to check it, so without
+    # normalization the padded name reaches native dispatch and fails
+    # there (UnknownTimeZoneError) even for windows with no explicit
+    # endpoints. Normalize once before validation; the same trimmed
+    # value is dispatched. model_construct bypasses pydantic's own
+    # string stripping so this test exercises the handler, not the model.
+    api, _pool = _fake()
+    base: dict[str, Any] = {
+        "tickers": ["AAA"],
+        "eventTypes": ["TRADE"],
+        "interval": None,
+        "duration": None,
+        "start_datetime": None,
+        "end_datetime": None,
+        "adjust": None,
+        "response_format": "json",
+        "tz": "  America/New_York  ",
+    }
+    base.update(window)
+    model = IntradayBarsInput if handler is get_intraday_bars else IntradayTicksInput
+    inp = model.model_construct(**base)
+    out = asyncio.run(handler(inp, api_factory=lambda: api))
+    assert out == [{"ticker": "AAA Equity", "PX_LAST": "7"}]
+    assert api.calls[0][1]["tz"] == "America/New_York"
+
+
+@pytest.mark.parametrize("handler", [get_intraday_bars, get_intraday_ticks])
+@pytest.mark.parametrize("bad_tz", ["   ", "  Bogus/Zone  "])
+def test_intraday_blank_or_unknown_padded_tz_rejected_before_factory(
+    handler: Any, bad_tz: str
+) -> None:
+    # WHY (19.2): normalization must not weaken validation: blank and
+    # unknown zones still fail naming `tz` before any session exists.
+    built: list[FakeApi] = []
+
+    def factory() -> FakeApi:
+        api = FakeApi()
+        built.append(api)
+        return api
+
+    base: dict[str, Any] = {
+        "tickers": ["AAA"],
+        "eventTypes": ["TRADE"],
+        "interval": None,
+        "duration": None,
+        "start_datetime": None,
+        "end_datetime": None,
+        "adjust": None,
+        "response_format": "json",
+        "tz": bad_tz,
+    }
+    model = IntradayBarsInput if handler is get_intraday_bars else IntradayTicksInput
+    inp = model.model_construct(**base)
+    with pytest.raises(ToolError, match=r"validation.*tz"):
+        asyncio.run(handler(inp, api_factory=factory))
+    assert built == []
 
 
 def test_http_app_bracketed_ipv6_rejects_foreign_host_and_origin() -> None:

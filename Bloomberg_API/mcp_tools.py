@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from typing import Any, Literal, Optional, Protocol, Union, cast
 
@@ -164,6 +165,40 @@ def _native_session_slot() -> NativeSessionLimiter:
         _native_session_limiter = NativeSessionLimiter(INTRADAY_CONCURRENCY_LIMIT)
         _native_session_limiter_loop = loop
     return _native_session_limiter
+
+
+# Server-owned native-shutdown executor (PR #88, 19.3): two workers,
+# owned by the MCP server lifecycle. The two-permit admission limit
+# bounds concurrent stops, so two workers always suffice while keeping
+# shutdown off the synchronous tools' default executor. Set by
+# ``mcp_server.build_server``; ``None`` (direct handler calls, tests)
+# keeps the default-executor stop path. One process serves one server,
+# so a module slot — like the limiter/semaphore — is sufficient.
+_stop_executor: Optional[ThreadPoolExecutor] = None
+
+
+def _current_stop_executor() -> Optional[ThreadPoolExecutor]:
+    """Server-owned stop executor, or ``None`` for the default path."""
+    return _stop_executor
+
+
+def _set_stop_executor(executor: Optional[ThreadPoolExecutor]) -> None:
+    """Register the server-owned stop executor (``None`` clears it)."""
+    global _stop_executor
+    _stop_executor = executor
+
+
+def shutdown_stop_executor() -> None:
+    """Drain and drop the server-owned stop executor, if any.
+
+    Called by the server lifecycle after outstanding intraday work has
+    settled, so no queued stop can still need a worker. Idempotent and
+    safe when nothing was ever registered.
+    """
+    global _stop_executor
+    executor, _stop_executor = _stop_executor, None
+    if executor is not None:
+        executor.shutdown(wait=True)
 
 
 def _intraday_slot() -> asyncio.Semaphore:
@@ -539,8 +574,15 @@ async def _intraday(
     config: Optional[Mapping[str, Any]] = None,
     *,
     is_tick: bool = False,
+    stop_executor: Optional[ThreadPoolExecutor] = None,
 ) -> ToolOutput:
     try:
+        # PR #88 (19.2): normalize `tz` before validation so the trimmed
+        # name is both validated and dispatched natively. Pydantic already
+        # strips via the server path; handler-level inputs (direct calls)
+        # must not forward a padded name the native handlers reject.
+        if "tz" in params and isinstance(params["tz"], str):
+            params["tz"] = params["tz"].strip()
         validate_tickers(tickers)
         validate_event_types(event_types, required=True)
         validate_intraday_keys(params.keys())
@@ -569,6 +611,10 @@ async def _intraday(
         from blp1 import ApiBB
 
         api_factory = ApiBB
+    # PR #88 (19.3): route the native stop to the server-owned executor
+    # when one is configured; direct handler calls without one keep the
+    # default-executor path (existing tests, embedders).
+    params["stop_executor"] = stop_executor
     async with _intraday_slot():
         api: Any = None
         try:
@@ -665,6 +711,7 @@ async def get_intraday_bars(
         api_factory,
         inp.response_format,
         config,
+        stop_executor=_current_stop_executor(),
     )
 
 
@@ -696,4 +743,5 @@ async def get_intraday_ticks(
         inp.response_format,
         config,
         is_tick=True,
+        stop_executor=_current_stop_executor(),
     )

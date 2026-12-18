@@ -141,3 +141,10 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 18.2 Reject non-null MCP tick `adjust` with a named validation error. Test that no API or native session is constructed. Update tool and client documentation.
 - [x] 18.3 Validate override types before acquiring a lease. Test reference and bulk calls with rejected containers, null, and non-finite numbers, and verify supported scalar values and Flask query strings still work.
 - [x] 18.4 Run targeted MCP, native intraday, and Flask regressions on Python 3.10 and 3.11.
+
+## 19. PR #88 OCR Delegate Review Follow-up
+
+- [x] 19.1 Remove the unused `# type: ignore[return-value]` in `IntradayTickEventHandler` without changing runtime behavior.
+- [x] 19.2 Add MCP regressions for whitespace-padded timezone names in bars and ticks, including windows with no explicit endpoints. Normalize `tz` before validation and pass the same value through native dispatch. Preserve early rejection of blank and unknown zones.
+- [x] 19.3 Add a deterministic test that holds all default executor workers busy, then triggers MCP intraday cancellation or timeout. Isolate native shutdown in server-owned executor capacity and verify shutdown starts before any blocked worker is released. Verify permits are not released early and are restored or quarantined according to the stop outcome.
+- [x] 19.4 Run strict mypy and targeted MCP and Flask regressions on Python 3.10 and 3.11.

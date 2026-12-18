@@ -184,6 +184,12 @@ In both native response callbacks, record a generic rejection message for `respo
 
 After `gather(..., return_exceptions=True)` settles, propagate any worker `CancelledError` before filtering ordinary exceptions. Do not treat cancellation as an upstream failure or flatten it as row data. Keep existing worker-owned shutdown confirmation and permit settlement unchanged. This shared behavior also applies to Flask intraday callers; successful response formats remain unchanged.
 
+### Normalize timezone and isolate native shutdown (PR #88)
+
+Trim MCP `tz` before validation and retain that value for timestamp resolution and native dispatch. Validation alone cannot normalize the dispatched value. Leave Flask timezone handling unchanged in this follow-up.
+
+Give MCP native shutdown a dedicated two-worker executor owned by the server lifecycle. The existing two-permit admission limit bounds concurrent stops. A larger shared executor would still allow synchronous calls to consume all workers. Drain the cleanup executor on server shutdown after outstanding intraday work settles. Preserve Flask's executor path and the existing worker-owned stop outcome, permit quarantine, and cancellation behavior. This isolates worker contention; it does not impose a timeout on native `stop()`.
+
 ## Open Questions
 
 - Exact extra settings beyond `MCP_MAX_ROWS`/`MCP_MAX_CHARS` (none planned) and the pinned `mcp` upper-bound verification — resolvable during implementation without spec changes.

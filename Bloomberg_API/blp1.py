@@ -719,6 +719,7 @@ class BloombergApi(object):
         data_type: str,
         tickers: Any,
         eventTypes: Union[str, list[str]],
+        session_limiter: Optional[asyncio.Semaphore] = None,
         **kwargs: Any,
     ) -> list[Any]:
         """
@@ -746,12 +747,15 @@ class BloombergApi(object):
             tickers = [tickers]
         if isinstance(eventTypes, str):
             eventTypes = [eventTypes]
-        # Bound live native sessions per call: one fan-out (tickers x event
-        # types) never holds more than two process_intra sessions at once.
-        semaphore = asyncio.Semaphore(2)
+        # Bound live native sessions. An injected limiter is shared across
+        # calls (the MCP server passes one two-permit limiter); without one
+        # each call keeps its own two-permit bound (Flask routes, script.py).
+        limiter = session_limiter if session_limiter is not None else asyncio.Semaphore(2)
 
         async def _bounded(ticker: str, event_type: Union[str, list[str]]) -> list[dict[str, Any]]:
-            async with semaphore:
+            # `async with` spans process_intra, whose finally stops the native
+            # session before returning, so the permit frees only after cleanup.
+            async with limiter:
                 return await process_intra(
                     self.sessionOptions, data_type, ticker, event_type, **kwargs
                 )
@@ -1023,7 +1027,11 @@ class ApiBB(BloombergApi):
         return data
 
     async def get_tick_data(
-        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        tickers: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[asyncio.Semaphore] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
@@ -1042,7 +1050,11 @@ class ApiBB(BloombergApi):
             default to 60 seconds
         """
         data = await super().get_intraday_data(
-            data_type="tick", tickers=tickers, eventTypes=eventTypes, **kwargs
+            data_type="tick",
+            tickers=tickers,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:
@@ -1050,7 +1062,11 @@ class ApiBB(BloombergApi):
         return res
 
     async def get_bar_data(
-        self, tickers: Union[str, list[str]], eventTypes: Union[str, list[str]], **kwargs: Any
+        self,
+        tickers: Union[str, list[str]],
+        eventTypes: Union[str, list[str]],
+        session_limiter: Optional[asyncio.Semaphore] = None,
+        **kwargs: Any,
     ) -> list[Any]:
         """
         Bloomberg historical intraday tick / bar data
@@ -1077,7 +1093,11 @@ class ApiBB(BloombergApi):
                 Case 4: None == Bloomberg default OR use kwargs
         """
         data = await super().get_intraday_data(
-            data_type="bar", tickers=tickers, eventTypes=eventTypes, **kwargs
+            data_type="bar",
+            tickers=tickers,
+            eventTypes=eventTypes,
+            session_limiter=session_limiter,
+            **kwargs,
         )
         res: list[Any] = []
         for sublist in data:

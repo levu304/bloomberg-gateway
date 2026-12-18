@@ -44,10 +44,33 @@ INTRADAY_CONCURRENCY_LIMIT = 2
 
 logger = logging.getLogger(__name__)
 
-# One semaphore per event loop: a module-level Semaphore would bind to the
-# first loop that waits on it and break when reused under a different loop.
+# One semaphore per event loop per role: a module-level Semaphore would bind
+# to the first loop that waits on it and break when reused under a different
+# loop. The two roles are deliberately distinct objects: the tool-call gate
+# bounds admitted transient ApiBB constructions, while the native-session
+# limiter bounds live process_intra sessions inside each admitted call.
+# Sharing one object would deadlock (gate holds both permits, workers wait).
 _intraday_semaphore: Optional[asyncio.Semaphore] = None
 _intraday_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+_native_session_semaphore: Optional[asyncio.Semaphore] = None
+_native_session_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _native_session_slot() -> asyncio.Semaphore:
+    """Shared two-permit limiter on live native intraday sessions.
+
+    One limiter per event loop, shared by the bar and tick handlers and
+    passed through ``ApiBB.get_bar_data``/``get_tick_data`` to the fan-out
+    in ``BloombergApi.get_intraday_data``: each worker acquires before
+    ``process_intra`` creates a native session and releases after its
+    cleanup. So overlapping calls cap at two live sessions in total.
+    """
+    global _native_session_semaphore, _native_session_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _native_session_semaphore is None or _native_session_semaphore_loop is not loop:
+        _native_session_semaphore = asyncio.Semaphore(INTRADAY_CONCURRENCY_LIMIT)
+        _native_session_semaphore_loop = loop
+    return _native_session_semaphore
 
 
 def _intraday_slot() -> asyncio.Semaphore:
@@ -486,7 +509,12 @@ async def get_intraday_bars(
         inp.tickers,
         inp.eventTypes,
         params,
-        lambda api: api.get_bar_data(tickers=inp.tickers, eventTypes=inp.eventTypes, **params),
+        lambda api: api.get_bar_data(
+            tickers=inp.tickers,
+            eventTypes=inp.eventTypes,
+            session_limiter=_native_session_slot(),
+            **params,
+        ),
         api_factory,
         inp.response_format,
         config,
@@ -511,7 +539,12 @@ async def get_intraday_ticks(
         inp.tickers,
         inp.eventTypes,
         params,
-        lambda api: api.get_tick_data(tickers=inp.tickers, eventTypes=inp.eventTypes, **params),
+        lambda api: api.get_tick_data(
+            tickers=inp.tickers,
+            eventTypes=inp.eventTypes,
+            session_limiter=_native_session_slot(),
+            **params,
+        ),
         api_factory,
         inp.response_format,
         config,

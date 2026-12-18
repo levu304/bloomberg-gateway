@@ -3321,8 +3321,12 @@ def _patch_apibb_super(
         data_type: Any = None,
         tickers: Any = None,
         eventTypes: Any = None,
+        session_limiter: Any = None,
         **kwargs: Any,
     ) -> Any:
+        # session_limiter is a named parameter (not part of kwargs): the
+        # forwarding contract for Bloomberg intraday params is unchanged.
+        assert session_limiter is None or isinstance(session_limiter, asyncio.Semaphore)
         calls.append(
             (
                 "get_intraday_data",

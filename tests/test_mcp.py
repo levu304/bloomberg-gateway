@@ -522,6 +522,165 @@ def test_intraday_concurrency_bounded_to_two_sessions() -> None:
     asyncio.run(run())
 
 
+def test_overlapping_bar_and_tick_fanout_shares_two_native_session_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (13.1): two admitted MCP calls must not each reach a per-call
+    # two-session limit (four live native sessions). Both intraday tools
+    # share one two-permit limiter; queued fan-out starts only after a
+    # running worker's native session cleanup has completed.
+    import blp1
+
+    state: dict[str, Any] = {"events": [], "active": 0, "peak": 0, "starts": 0}
+    built: list[Any] = []
+    two_active: Any = None
+    release_first: Any = None
+    third_started: Any = None
+
+    async def instrumented_process_intra(
+        _options: Any, data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+    ) -> Any:
+        state["starts"] += 1
+        start_no = state["starts"]
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        state["events"].append(("start", data_type, ticker, event_type))
+        if state["active"] == 2:
+            two_active.set()
+        if start_no == 3:
+            third_started.set()
+        await release_first.wait()
+        state["events"].append(("stop", data_type, ticker, event_type))
+        state["active"] -= 1
+        return [{"ticker": ticker, "type": event_type}]
+
+    monkeypatch.setattr(blp1, "process_intra", instrumented_process_intra)
+    api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+    def factory() -> Any:
+        built.append(api)
+        return api
+
+    async def run() -> tuple[Any, Any]:
+        nonlocal two_active, release_first, third_started
+        two_active = asyncio.Event()
+        release_first = asyncio.Event()
+        third_started = asyncio.Event()
+        bars_task = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA", "BBB"], eventTypes=["TRADE", "BID"]),
+                api_factory=factory,
+            )
+        )
+        ticks_task = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        both = asyncio.gather(bars_task, ticks_task)
+        await asyncio.wait_for(two_active.wait(), timeout=5)
+        # Both permits are held by running workers. No third native session
+        # may start -- across either call -- until a cleanup completes.
+        await asyncio.sleep(0.05)
+        assert state["starts"] == 2, state["events"]
+        release_first.set()
+        await asyncio.wait_for(third_started.wait(), timeout=5)
+        # The third start follows a stop: a permit frees only after cleanup.
+        assert state["events"][2][0] == "stop", state["events"]
+        return await asyncio.wait_for(both, timeout=5)
+
+    bars, ticks = asyncio.run(run())
+    assert state["peak"] == 2, state["events"]
+    assert state["starts"] == 5  # 2 tickers x 2 bar event types + 1 tick fan-out
+    starts = [e for e in state["events"] if e[0] == "start"]
+    stops = [e for e in state["events"] if e[0] == "stop"]
+    assert len(starts) == len(stops) == 5
+    # Queued work waited for cleanup: the third start follows a stop.
+    assert state["events"][2][0] == "stop", state["events"]
+    assert len(bars) == 4
+    assert len(ticks) == 1
+
+
+def test_failed_and_cancelled_intraday_work_does_not_strand_native_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WHY (13.3): a permit is held only across process_intra (whose finally
+    # stops the native session). A failed or cancelled worker must release
+    # its permit after cleanup, never strand it and never free it early --
+    # otherwise later intraday calls stall or exceed the two-session cap.
+    import blp1
+
+    state: dict[str, Any] = {"events": [], "starts": 0, "active": 0, "peak": 0}
+    allow_finish: Any = None
+    two_started: Any = None
+
+    async def instrumented_process_intra(
+        _options: Any, data_type: Any, ticker: Any, event_type: Any, **_kwargs: Any
+    ) -> Any:
+        state["starts"] += 1
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        state["events"].append(("start", data_type, ticker, event_type))
+        if state["starts"] == 2:
+            two_started.set()
+        try:
+            await allow_finish.wait()
+            if ticker == "BAD":
+                raise ConnectionError("session down")
+            return [{"ticker": ticker, "type": event_type}]
+        finally:
+            state["events"].append(("stop", data_type, ticker, event_type))
+            state["active"] -= 1
+
+    monkeypatch.setattr(blp1, "process_intra", instrumented_process_intra)
+    api = _make_apibb(monkeypatch, ScriptedSession(start_result=True))
+
+    def factory() -> Any:
+        return api
+
+    async def run() -> None:
+        nonlocal allow_finish, two_started
+        allow_finish = asyncio.Event()
+        two_started = asyncio.Event()
+        # One failing call (all per-ticker requests fail -> connection error)
+        # and one call that will be cancelled mid-flight.
+        failing = asyncio.create_task(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["BAD"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        doomed = asyncio.create_task(
+            get_intraday_ticks(
+                IntradayTicksInput(tickers=["CCC"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            )
+        )
+        await asyncio.wait_for(two_started.wait(), timeout=5)
+        assert state["starts"] == 2, state["events"]
+        # Cancel while both native sessions are live, then let cleanup run.
+        doomed.cancel()
+        allow_finish.set()
+        with pytest.raises(ToolError, match=r"connection.*session down"):
+            await failing
+        await asyncio.gather(doomed, return_exceptions=True)
+        assert doomed.cancelled()
+        # A fresh call completes promptly: no permit stranded, none freed
+        # before the cancelled worker's cleanup stop event.
+        out = await asyncio.wait_for(
+            get_intraday_bars(
+                IntradayBarsInput(tickers=["AAA"], eventTypes=["TRADE"]),
+                api_factory=factory,
+            ),
+            timeout=5,
+        )
+        assert out == [{"ticker": "AAA", "type": "TRADE"}]
+        assert state["peak"] <= 2, state["events"]
+
+    asyncio.run(run())
+
+
 def test_intraday_close_failure_preserves_success() -> None:
     api, _pool = _fake()
 

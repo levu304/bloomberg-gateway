@@ -82,6 +82,8 @@ Blocking sync `blpapi` calls run off the MCP event-loop thread (worker thread) s
 
 Round 5: the bound is enforced on native transient sessions in shared `BloombergApi.get_intraday_data` (a semaphore around each `process_intra` task), so one call's ticker × event-type fan-out never creates more than two live native sessions; the MCP wrapper `_intraday_slot` bound stays as the tool-call gate. Shared `blp1` change: Flask intraday routes inherit the same session bound with no route code change (large fan-outs run slower, bounded).
 
+PR #83 follow-up: two admitted MCP calls can each reach the per-call native limit, for four live sessions. Give the MCP server one two-permit native-session limiter shared by its bar and tick handlers. Pass it through the intraday call path to the fan-out in `BloombergApi.get_intraday_data`; each worker acquires before `process_intra` creates a session and releases after cleanup finishes. Cancellation must not release a permit before cleanup. Keep the MCP tool-call gate for transient `ApiBB` construction and the existing per-call limiter for Flask. Lowering the tool-call gate to one would also cap native sessions, but would serialize independent requests even when both could fit.
+
 Alternative: pooled intraday (rejected: callback sessions in `async_handler.py` are per-fetch by design; pooling them changes the hazard model the lifecycle spec was written against).
 
 ### D3. Two-layer input validation

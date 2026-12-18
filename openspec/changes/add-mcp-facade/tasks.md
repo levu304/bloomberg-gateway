@@ -103,3 +103,9 @@ PR #82 closed without merging. Host normalization and field-info error changes e
 - [x] 12.2 Verify the local `field_info` fix using a fake session that fails service open. Assert `ConnectionError` at the API boundary and a classified MCP error with no data.
 - [x] 12.3 Validate supplied intraday datetimes and `tz` before acquiring a slot or constructing `ApiBB`. Test bars and ticks with malformed one-sided dates, blank and unknown timezone names, and valid inputs. Assert errors name the parameter and the invalid calls never invoke the factory.
 - [x] 12.4 After 12.1–12.3, run regression checks and strict OpenSpec validation. Record results and retain existing Flask behavior.
+
+## 13. PR #83 Review Follow-up
+
+- [x] 13.1 Add a regression test with overlapping MCP bar and tick calls, multiple tickers, and multiple bar event types. Instrument native session creation and cleanup; assert peak live sessions is at most two and queued work waits until cleanup completes.
+- [x] 13.2 Share one two-permit native-session limiter across both MCP intraday tools. Acquire before native creation and release after cleanup. Preserve the existing tool-call gate and Flask behavior.
+- [x] 13.3 Verify failed and cancelled requests do not strand permits or free them before cleanup. Run existing intraday success, partial-failure, all-failure, and Flask regression checks.

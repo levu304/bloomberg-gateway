@@ -160,7 +160,7 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 
 ### Requirement: Bounded, cleanup-safe intraday execution
 
-Intraday tools SHALL run through transient `ApiBB` instances with live transient native sessions bounded to two, including per-ticker and per-event fan-out within one call; excess work SHALL wait rather than construct additional sessions. Cleanup SHALL run on success and error paths and SHALL NOT mask data or the original classified error. When every per-request intraday call fails, the tool SHALL return a connection tool error.
+Intraday tools SHALL use transient `ApiBB` instances. Each MCP server SHALL cap live native intraday sessions at two across concurrent bar and tick calls, including fan-out. Excess requests SHALL wait for cleanup before creating a session. Cleanup SHALL run on success, error, and cancellation without masking data or the original classified error. If all requests in a call fail, the tool SHALL return a connection tool error.
 
 #### Scenario: Intraday concurrency bounded
 
@@ -171,6 +171,11 @@ Intraday tools SHALL run through transient `ApiBB` instances with live transient
 
 - **WHEN** one intraday call requests multiple tickers and multiple event types
 - **THEN** no more than two transient native sessions exist at once and excess per-request work waits
+
+#### Scenario: Overlapping bar and tick fan-out shares capacity
+
+- **WHEN** bar and tick calls overlap and their combined fan-out needs more than two native sessions
+- **THEN** peak live native sessions across both calls is at most two, and queued requests start only when cleanup frees capacity
 
 #### Scenario: Cleanup failure does not mask success
 

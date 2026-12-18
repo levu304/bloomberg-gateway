@@ -19,6 +19,7 @@ import uvicorn
 from dotenv import dotenv_values
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_tools import (
     BqlInput,
     BulkDataInput,
@@ -301,9 +302,31 @@ def _register_intraday_tools(server: FastMCP) -> None:
         return await mcp_tools.get_intraday_ticks(inp, config=config)
 
 
+def _loopback_transport_security(host: str) -> Optional[TransportSecuritySettings]:
+    """DNS-rebinding settings matching a loopback bind host, else ``None``.
+
+    The SDK auto-enables protection only for exact ``127.0.0.1``/``localhost``/
+    ``::1`` binds; deriving settings from any loopback host (e.g. ``127.0.0.2``)
+    keeps Host/Origin validation active for every loopback bind.
+    """
+    if not is_loopback_host(host):
+        return None
+    bare = f"[{host}]" if ":" in host else host
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[bare, f"{bare}:*"],
+        allowed_origins=[f"http://{bare}", f"http://{bare}:*"],
+    )
+
+
 def build_server(pool: PoolLike, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> FastMCP:
     """Assemble FastMCP with exactly the nine tier-1 tools over ``pool``."""
-    server = FastMCP("bloomberg-gateway", host=host, port=port)
+    server = FastMCP(
+        "bloomberg-gateway",
+        host=host,
+        port=port,
+        transport_security=_loopback_transport_security(host),
+    )
     _register_sync_tools(server, pool)
     _register_intraday_tools(server)
     return server

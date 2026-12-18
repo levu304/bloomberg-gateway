@@ -144,6 +144,15 @@ def validate_fields(fields: Sequence[str]) -> None:
     _validate_list(fields, "fields", MAX_FIELDS, required=True)
 
 
+def validate_field_ids(field_ids: Sequence[str]) -> None:
+    """Raise ValueError unless 1..MAX_FIELDS field ids are supplied.
+
+    Errors name ``field_ids`` (the MCP ``bloomberg_get_field_info`` parameter),
+    not ``fields``.
+    """
+    _validate_list(field_ids, "field_ids", MAX_FIELDS, required=True)
+
+
 def validate_event_types(event_types: Sequence[str], *, required: bool = False) -> None:
     """Raise ValueError when more than MAX_EVENT_TYPES event types are supplied.
 

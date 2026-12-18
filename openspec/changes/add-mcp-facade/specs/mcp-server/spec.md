@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Exposes Bloomberg data to MCP clients as typed tools over the gateway's existing pooled, validated terminal access layer, without changing any Flask route behavior.
+Exposes Bloomberg data to MCP clients as typed tools over the gateway's existing pooled, validated terminal access layer, without changing Flask route code; shared-helper failure-surfacing changes Flask outcomes only through existing Flask error mapping (see design D8).
 
 ## ADDED Requirements
 
@@ -42,6 +42,10 @@ Tool parameters SHALL be validated before any Bloomberg request is sent, reusing
 - **WHEN** an intraday tool is called with an empty `eventTypes` list
 - **THEN** the call fails with a validation tool error naming `eventTypes` and no transient session is constructed
 
+#### Scenario: Field-id errors name field_ids
+- **WHEN** `bloomberg_get_field_info` is called with an oversized or blank-containing `field_ids` list
+- **THEN** the call fails with a validation tool error naming `field_ids` and no pool lease is acquired
+
 #### Scenario: Valid input proceeds
 
 - **WHEN** a client calls a tool with parameters within all bounds
@@ -78,7 +82,7 @@ Tool results SHALL default to structured JSON carrying the data rows unchanged. 
 
 ### Requirement: Visible truncation in formatted output
 
-Formatted output SHALL be capped at a configured row and character limit. When truncation occurs, the result SHALL state that it was truncated and give the untruncated total; truncation SHALL NOT occur silently. The stated shown-row count SHALL equal the number of data rows actually present in the returned content, including when the character cap triggers truncation.
+Formatted output SHALL be capped at a configured row and character limit. When truncation occurs, the result SHALL state that it was truncated and give the untruncated total; truncation SHALL NOT occur silently. The stated shown-row count SHALL equal the number of data rows actually present in the returned content, including when the character cap triggers truncation. Final output including header and notice SHALL NOT exceed the limit.
 
 #### Scenario: Large result truncated visibly
 
@@ -95,9 +99,13 @@ Formatted output SHALL be capped at a configured row and character limit. When t
 - **WHEN** a result exceeds the character cap before the row cap
 - **THEN** the truncation notice states the total row count and a shown count equal to the data rows present in the returned content
 
+#### Scenario: Character cap is a hard bound
+- **WHEN** markdown output is truncated by the character cap
+- **THEN** the returned content length does not exceed the configured character limit, counting header and truncation notice
+
 ### Requirement: Structured tool errors
 
-Failures SHALL be returned as tool errors distinguishing validation, connection/pool, and upstream Bloomberg failures. Error text SHALL NOT be returned as successful data rows. Upstream failure strings from any called operation (including index-member lookup) SHALL surface as connection/upstream tool errors, never as data or unclassified exceptions. A field-search service-open failure SHALL surface the same way, never as an empty successful result.
+Failures SHALL be returned as tool errors distinguishing validation, connection/pool, and upstream failures. Error text SHALL NOT be returned as data. Upstream failure strings from any called operation (including index-member lookup) SHALL surface as connection/upstream tool errors, never as data or unclassified exceptions. A field-search service-open failure SHALL surface the same way, never as an empty success. Malformed or empty index-member results SHALL surface the same way.
 
 #### Scenario: Validation error shape
 
@@ -111,6 +119,10 @@ Failures SHALL be returned as tool errors distinguishing validation, connection/
 
 #### Scenario: Universe upstream failure shape
 - **WHEN** the universe tool's index-member lookup returns an upstream failure string
+- **THEN** the tool error identifies a connection/upstream failure and contains no data rows
+
+#### Scenario: Malformed index-member rows surface as upstream failure
+- **WHEN** the index-member lookup returns a row missing the member value, a null member value, or no members for a requested index
 - **THEN** the tool error identifies a connection/upstream failure and contains no data rows
 
 #### Scenario: Field search service-open failure
@@ -162,7 +174,7 @@ The server SHALL serve MCP exclusively over streamable-http on the configured ho
 
 ### Requirement: HTTP bind safety and authentication
 
-The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and SHALL refuse startup otherwise. When a key is set, requests without a valid Bearer token SHALL be rejected with a `WWW-Authenticate: Bearer` header. Token comparison SHALL be byte-safe: malformed or non-ASCII values SHALL be rejected as unauthenticated, never as server errors. Non-loopback startup SHALL log a plaintext-traffic warning.
+The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and SHALL refuse startup otherwise. When a key is set, requests without a valid Bearer token SHALL be rejected with a `WWW-Authenticate: Bearer` header. Token comparison SHALL be byte-safe: malformed or non-ASCII values SHALL be rejected as unauthenticated, never as server errors. Non-loopback startup SHALL log a plaintext warning. Loopback binds SHALL enable DNS-rebinding protection matching the bind host.
 
 #### Scenario: Non-loopback bind without key refused
 
@@ -182,6 +194,10 @@ The server SHALL require `MCP_API_KEY` before serving on a non-loopback host and
 
 - **WHEN** the server starts on a loopback host with no API key set
 - **THEN** the server starts normally
+
+#### Scenario: Non-default loopback bind has rebinding protection
+- **WHEN** the server starts keyless on a non-default loopback host such as `127.0.0.2`
+- **THEN** requests with a foreign `Host` are rejected without tool execution, and requests with a matching loopback `Host` proceed
 
 #### Scenario: Unauthenticated response carries Bearer challenge
 

@@ -929,7 +929,15 @@ class ApiBB(BloombergApi):
         tickers = super().get_bulk_data([index + " INDEX" for index in indices], ["INDX_MEMBERS"])
         if isinstance(tickers, str):
             raise ConnectionError(tickers)
-        return list(map(lambda x: x["Member Ticker and Exchange Code"] + " Equity", tickers))
+        members: list[str] = []
+        for row in tickers:
+            value = row.get("Member Ticker and Exchange Code") if isinstance(row, dict) else None
+            if not isinstance(value, str) or not value:
+                raise ConnectionError("Failed to get index members: malformed INDX_MEMBERS rows")
+            members.append(value + " Equity")
+        if not members:
+            raise ConnectionError("Failed to get index members: no INDX_MEMBERS rows")
+        return members
 
     def getIndexMembers(self, indices: Union[str, list[str]]) -> list[Any]:
         return self._index_member_tickers(indices)

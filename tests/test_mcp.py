@@ -623,6 +623,84 @@ def test_by_index_methods_raise_connection_error_on_failure_string(
     assert downstream == []
 
 
+@pytest.mark.parametrize(
+    "bulk_rows",
+    [
+        [{"ticker": "VNINDEX INDEX"}],
+        [{"Member Ticker and Exchange Code": None}],
+        [],
+    ],
+    ids=["missing-key", "null-value", "empty"],
+)
+def test_index_member_malformed_rows_raise_connection_error(
+    monkeypatch: pytest.MonkeyPatch, bulk_rows: Any
+) -> None:
+    import blp1
+
+    downstream: list[str] = []
+
+    def fake_downstream(name: str) -> Any:
+        def _fake(self: blp1.BloombergApi, *args: Any, **kwargs: Any) -> Any:
+            downstream.append(name)
+            return []
+
+        return _fake
+
+    async def fake_intraday(self: blp1.BloombergApi, *args: Any, **kwargs: Any) -> Any:
+        downstream.append("intraday")
+        return []
+
+    monkeypatch.setattr(blp1.ApiBB, "start", lambda self: None)
+    monkeypatch.setattr(blp1.BloombergApi, "get_bulk_data", lambda self, *a, **k: bulk_rows)
+    monkeypatch.setattr(blp1.BloombergApi, "get_field_data", fake_downstream("field"))
+    monkeypatch.setattr(blp1.BloombergApi, "get_historical_data", fake_downstream("hist"))
+    monkeypatch.setattr(blp1.BloombergApi, "get_intraday_data", fake_intraday)
+    api = blp1.ApiBB()
+    with pytest.raises(ConnectionError):
+        api.getIndexMembers(["VNINDEX"])
+    calls: list[Callable[[], Any]] = [
+        lambda: api.get_historical_data_by_index(["VNINDEX"], ["PX_LAST"], "20240101", "20240102"),
+        lambda: api.get_field_data_by_index(["VNINDEX"], ["PX_LAST"]),
+        lambda: api.get_bulk_data_by_index(["VNINDEX"], ["PX_LAST"]),
+        lambda: asyncio.run(api.get_tick_data_by_index(["VNINDEX"], ["TRADE"])),
+        lambda: asyncio.run(api.get_bar_data_by_index(["VNINDEX"], ["TRADE"])),
+    ]
+    for call in calls:
+        with pytest.raises(ConnectionError):
+            call()
+    assert downstream == []
+
+
+def test_universe_malformed_member_rows_surface_connection_tool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import blp1
+
+    monkeypatch.setattr(blp1.ApiBB, "start", lambda self: None)
+    monkeypatch.setattr(
+        blp1.BloombergApi, "get_bulk_data", lambda self, *a, **k: [{"ticker": "VNINDEX INDEX"}]
+    )
+    pool = FakePool(blp1.ApiBB())  # type: ignore[arg-type]
+    with pytest.raises(ToolError, match=r"connection"):
+        get_universe(pool, UniverseInput(indices=["VNINDEX"]))
+
+
+def test_field_info_oversized_field_ids_named_and_no_lease() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*field_ids"):
+        get_field_info(pool, FieldInfoInput(field_ids=[f"F{i}" for i in range(101)]))
+    assert pool.acquire_count == 0
+    assert api.calls == []
+
+
+def test_field_info_blank_field_ids_named_and_no_lease() -> None:
+    api, pool = _fake()
+    with pytest.raises(ToolError, match=r"validation.*field_ids"):
+        get_field_info(pool, FieldInfoInput(field_ids=["PX_LAST", ""]))
+    assert pool.acquire_count == 0
+    assert api.calls == []
+
+
 def test_field_search_service_open_failure_raises_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -703,6 +781,15 @@ def test_formatter_markdown_char_cap_notice_counts_only_present_rows() -> None:
     assert isinstance(out, str)
     present = out.count("x" * 50)
     assert present == 1
+    assert f"showing {present} of 20 rows" in out
+
+
+def test_formatter_markdown_char_cap_is_hard_bound_including_notice() -> None:
+    rows = [{"n": "x" * 50} for _ in range(20)]
+    out = format_result(rows, "markdown", 100, 100)
+    assert isinstance(out, str)
+    assert len(out) <= 100
+    present = out.count("x" * 50)
     assert f"showing {present} of 20 rows" in out
 
 
@@ -914,6 +1001,28 @@ def test_http_app_loopback_without_key_starts() -> None:
     with TestClient(app, base_url="http://127.0.0.1:8080", raise_server_exceptions=False) as client:
         resp = client.post("/mcp", json=_mcp_init_payload(), headers=headers)
         assert resp.status_code == 200
+
+
+def test_http_app_nondefault_loopback_rejects_foreign_host_and_origin() -> None:
+    api, pool = _fake()
+    app = build_http_app(build_server(pool, host="127.0.0.2"), "")
+    headers = {"Accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://127.0.0.2:8080", raise_server_exceptions=False) as client:
+        foreign_host = client.post(
+            "/mcp",
+            json=_mcp_init_payload(),
+            headers={**headers, "Host": "evil.example:8080"},
+        )
+        assert foreign_host.status_code == 421
+        foreign_origin = client.post(
+            "/mcp",
+            json=_mcp_init_payload(),
+            headers={**headers, "Origin": "https://evil.example"},
+        )
+        assert foreign_origin.status_code == 403
+        assert api.calls == []
+        allowed = client.post("/mcp", json=_mcp_init_payload(), headers=headers)
+        assert allowed.status_code == 200
 
 
 def test_mcp_docs_are_remote_only_with_tls_guidance() -> None:

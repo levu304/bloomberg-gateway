@@ -18,6 +18,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from overrides import (
     parse_int_param,
     validate_event_types,
+    validate_field_ids,
     validate_fields,
     validate_indices,
     validate_intraday_keys,
@@ -195,13 +196,20 @@ def format_result(
     included = 0
     for row in rows[:max_rows]:
         line = "| " + " | ".join(_cell(row.get(col)) for col in columns) + " |"
-        if len(text) + 1 + len(line) > max_chars:
+        # Reserve the truncation notice inside the cap so the final output
+        # (header + rows + notice) never exceeds max_chars.
+        notice = (
+            f"\n\nTruncated: showing {included + 1} of {len(rows)} rows."
+            if included + 1 < len(rows)
+            else ""
+        )
+        if len(text) + 1 + len(line) + len(notice) > max_chars:
             break
         text += "\n" + line
         included += 1
     if included < len(rows):
         text += f"\n\nTruncated: showing {included} of {len(rows)} rows."
-    return text
+    return text[:max_chars]
 
 
 # --- error classification / execution helpers ---------------------------------
@@ -327,7 +335,7 @@ def get_field_info(
     pool: PoolLike, inp: FieldInfoInput, config: Optional[Mapping[str, Any]] = None
 ) -> ToolOutput:
     def validate() -> None:
-        validate_fields(inp.field_ids)
+        validate_field_ids(inp.field_ids)
 
     return _execute_sync(
         pool, validate, lambda api: api.field_info(inp.field_ids), inp.response_format, config
